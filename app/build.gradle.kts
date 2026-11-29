@@ -13,6 +13,12 @@ plugins {
 // ---------------------------------------------------------------------------
 val mobiusAppName = "MOBIUS"
 
+// v9.2.1 keystore persisten — didefinisikan di level atas supaya file()
+// (Project.file) tersedia tanpa ambiguitas receiver di dalam blok android {}.
+// Dipakai HANYA jika file-nya ada; kalau tidak ada, signingConfigs debug
+// dibiarkan default (lihat komentar di dalam android {}).
+val persistentDebugKeystore = file("/home/hatch/.android/debug.keystore")
+
 android {
     namespace = "com.mobius"
     compileSdk = 35
@@ -38,12 +44,19 @@ android {
     // /home/hatch/.android/debug.keystore (persisten, kunci v9.2.1,
     // SHA-256 46:A5:04:55:…). JANGAN ubah path ini. -Duser.home TIDAK
     // bekerja untuk ini (dicoba 29 Nov, plugin tetap memakai /root).
+    // 30 Nov 2026 — KONDISIONAL: keystore persisten dipakai HANYA jika
+    // file-nya ada. Di mesin/VM baru tanpa file ini, blok di bawah tidak
+    // mengubah apa-apa dan Gradle memakai debug signing default-nya
+    // (keystore auto-generated), jadi build TIDAK gagal.
     signingConfigs {
         getByName("debug") {
-            storeFile = file("/home/hatch/.android/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+            if (persistentDebugKeystore.exists()) {
+                storeFile = persistentDebugKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+            // else: biarkan default — Gradle memakai debug keystore bawaannya.
         }
     }
 

@@ -24,11 +24,30 @@ only the entry point — the product is the layer behind it.
 **Built and running.** Current version is **v9.2.4** (versionCode 15, APK ~62 MB,
 `assembleDebug` verified, `apksigner` SHA-256 `46a5…` — updates install over the
 previous version without uninstall). v9.2.4 adds self-growing agents (see below).
-**APK (v9.2.4, for judges):** [mobius-debug-v9.2.4.apk — Google Drive](https://drive.google.com/file/d/1RCBrLv4WUt07vgz6vpJlF8a0HkmD71Z0/view?usp=drivesdk)
+**APK (v9.2.4, for judges):** [GitHub Release](https://github.com/unuserv01-lab/mobius-android/releases/tag/v9.2.4) (mobius-debug-v9.2.4.apk, 62 MB) · [Google Drive](https://drive.google.com/file/d/1RCBrLv4WUt07vgz6vpJlF8a0HkmD71Z0/view?usp=drivesdk)
 (direct download: `https://drive.google.com/uc?id=1RCBrLv4WUt07vgz6vpJlF8a0HkmD71Z0&export=download`).
 The app is installed and running on a physical Xiaomi phone (bubble, accessibility,
 notifications, usage access all ON). Gemini Nano is **unavailable on the test
 Xiaomi** (no AICore) — it falls back to cloud when allowed.
+
+## Verification status
+
+Read this first. We separate what was run from what was only written.
+
+**Run on a real phone (Xiaomi, no Gemini Nano / AICore):**
+- The app installs and runs (APK v9.2.4).
+- The router detects that Gemini Nano is unavailable and writes that decision to the routing log.
+- With "Allow cloud AI" OFF, cloud calls are blocked and logged as "blocked". With it ON, requests go to Gemini in the cloud and the log says why.
+- WhatsApp reply flow: partially working (see the status table below).
+
+**Implemented, never run on a Nano-capable device:**
+- On-device inference through Firebase AI Logic (`OnDeviceAI`, locked to `ONLY_ON_DEVICE`), Nano triage, and the model download flow. The code compiles against the real SDK, but we have not seen Gemini Nano answer a prompt on any device. We do not claim it works.
+
+**Simulated:**
+- Router decisions for the four Nano states (available, downloadable, downloading, unavailable) are exercised in unit tests with fake providers. These tests do not call Firebase or Nano.
+
+**Experimental, not run in a browser:**
+- The Chrome extension builds and type-checks. It has not been loaded or run in Chrome, and on-device inference through it is untested.
 
 | Area | Status |
 |---|---|
@@ -86,7 +105,7 @@ Full detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Permissions: [`docs
 
 | | Principle | Where |
 |---|---|---|
-| P1 | Core runs locally | `core/` — no network code outside `ai/` |
+| P1 | Core runs locally | network access is limited to ai/, fetch_page (read-only GET), and the optional laptop bridge (RemoteGateway) |
 | P2 | Subagent = temporary worker | `AgentFactory` creates one per task; `AgentScope.runAndDestroy` |
 | P3 | On-device AI first | `AIRouter` tries `OnDeviceAI` first for light tasks |
 | P4 | Cloud = borrowed | `AIRouter` is the only caller of `CloudAI`; needs *Allow cloud AI* |
@@ -104,6 +123,8 @@ Full detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Permissions: [`docs
 - **`ai/OnDeviceAI.kt`** — `Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(..., onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_ON_DEVICE))` → `generateContent(prompt)`. Also `FirebaseAIOnDevice.checkStatus()` / `download()` for Nano availability.
 - **`ai/CloudAI.kt`** — the same SDK with the cloud model only.
 - **`ai/AIRouter.kt`** — our own routing on top (instead of the SDK's built-in `PREFER_ON_DEVICE`) because we must enforce the user's *Allow cloud AI* gate and log every decision. It uses `ONLY_ON_DEVICE` for Nano and a cloud-only model for cloud, so the SDK can never silently go to the cloud on our behalf.
+
+> **Note:** "Allow cloud AI" gates AI model calls only (Gemini, OpenRouter, Lebrel, custom providers). The signed-in Google account is used for Gmail, Calendar, Drive and Docs tools — not for AI — and is governed by sign-in, not by this toggle.
 - **App Check** — `MobiusApp.installAppCheck()` installs `DebugAppCheckProviderFactory` (debug tokens are accepted for the submission).
 
 Prompts are called for: **intent parsing** (every task), **reply drafting** (WhatsApp task), **chat answers**.
@@ -169,12 +190,14 @@ MOBIUS is not only this Android app. The same layer also exists as a **Chrome
 Extension** (Manifest V3) — the **Web/Chrome track** entry for Firebase
 #BuildHybridAI 2026. Repo: [unuserv01-lab/mobius-extension](https://github.com/unuserv01-lab/mobius-extension).
 
-**What it does:** a floating bubble + Side Panel in the browser, with the same
+> **Experimental:** builds and type-checks; has not been loaded or run in a browser; on-device inference through it is untested.
+
+**What it is meant to do:** a floating bubble + Side Panel in the browser, with the same
 Core Orchestrator, hybrid AI routing (Gemini Nano on-device first, cloud only
-when allowed) and permission gates. It summarises the active page, drafts smart
-replies on WhatsApp Web, searches prices (Shopee / Tokopedia skills), and since
-v9.2.4 it has the same self-growing agents (loop → skill, `fetch_page`,
-DynamicAgent).
+when allowed) and permission gates. It is intended to summarise the active page, draft smart
+replies on WhatsApp Web, search prices (Shopee / Tokopedia skills), and since
+v9.2.4 it includes the same self-growing agents (loop → skill, `fetch_page`,
+DynamicAgent) — none of this has been run in a browser yet.
 
 **Why the extension was built — three reasons:**
 
@@ -182,13 +205,13 @@ DynamicAgent).
    phone alone cannot do heavy web work. Through the **laptop bridge** (a small
    local server, `bridge/bridge.mjs`, port 8787), the phone sends a task —
    e.g. "cari harga sepatu di Shopee" — and the extension running in the laptop's
-   Chrome claims it, runs it, and posts the result back. The phone you already
+   Chrome is meant to claim it, run it, and post the result back. The phone you already
    own becomes the remote for the browser you work in.
-2. **On-device Nano can actually run there.** Gemini Nano needs a capable
+2. **On-device Nano could run there — untested.** Gemini Nano needs a capable
    machine (Chrome 138+ with the Prompt API on desktop). The test Xiaomi has no
    AICore, so Nano has never run on the phone. On a laptop with enough RAM/VRAM,
-   the extension is where the on-device promise is real — not a claim, but a
-   place where it can be tested.
+   the extension is where the on-device path could be tested — but it has not
+   been, so on-device inference through the extension is untested.
 3. **The browser is where the web work happens.** Shopping, WhatsApp Web,
    reading long pages — all of it lives in browser tabs, not in phone apps.
    The extension puts the MOBIUS layer there, so the same assistant works
@@ -217,7 +240,7 @@ the browser you work in — and the bridge lets the phone drive the browser.
 
 ## Build and run
 
-1. **Android Studio** (current stable), JDK 17, a **physical Android device** (Pixel 8+ recommended for Nano).
+1. **Android Studio** (current stable), JDK 21, a **physical Android device** (see the [ML Kit GenAI supported devices](https://developers.google.com/ml-kit/genai) for Nano-capable hardware).
 2. Create a Firebase project; in **Build → AI Logic** enable the **Gemini Developer API**. Add an Android app with package `com.mobius`, download **`google-services.json`** into `app/`. (A `google-services.json` for the hackathon Firebase project is already included in this repo — replace it with your own project's file if you fork. It is a public client config, not a secret.)
 3. Open the project, let Gradle sync. If sync complains about versions (AGP / compileSdk / Firebase), bump them in `build.gradle.kts` / `app/build.gradle.kts`; the Firebase versions to use are on the [official hybrid inference page](https://firebase.google.com/docs/ai-logic/hybrid/android/get-started).
 4. Run once; copy the **App Check debug token** from Logcat (tag `DebugAppCheckProvider`) and register it in **Firebase console → App Check → Apps → Manage debug tokens**. Also enable App Check enforcement for AI Logic if you want it enforced.
