@@ -186,8 +186,8 @@ on a real screen.
 ## The Chrome extension — the other half of MOBIUS
 
 MOBIUS is not only this Android app. The same layer also exists as a **Chrome
-Extension** (Manifest V3) — the **Web/Chrome track** entry for Firebase
-#BuildHybridAI 2026. Repo: [unuserv01-lab/mobius-extension](https://github.com/unuserv01-lab/mobius-extension).
+Extension** (Manifest V3) — a companion to this Android entry for Firebase
+#BuildHybridAI 2026 (not a separate submission). Repo: [unuserv01-lab/mobius-extension](https://github.com/unuserv01-lab/mobius-extension).
 
 > **Experimental:** builds and type-checks; has not been loaded or run in a browser; on-device inference through it is untested.
 
