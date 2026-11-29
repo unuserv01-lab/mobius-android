@@ -24,6 +24,8 @@ only the entry point — the product is the layer behind it.
 **Built and running.** Current version is **v9.2.4** (versionCode 15, APK ~62 MB,
 `assembleDebug` verified, `apksigner` SHA-256 `46a5…` — updates install over the
 previous version without uninstall). v9.2.4 adds self-growing agents (see below).
+**APK (v9.2.4, for judges):** [mobius-debug-v9.2.4.apk — Google Drive](https://drive.google.com/file/d/1RCBrLv4WUt07vgz6vpJlF8a0HkmD71Z0/view?usp=drivesdk)
+(direct download: `https://drive.google.com/uc?id=1RCBrLv4WUt07vgz6vpJlF8a0HkmD71Z0&export=download`).
 The app is installed and running on a physical Xiaomi phone (bubble, accessibility,
 notifications, usage access all ON). Gemini Nano is **unavailable on the test
 Xiaomi** (no AICore) — it falls back to cloud when allowed.
@@ -160,6 +162,41 @@ is a known gap (see *Phone-test findings*); use "buatkan agen …" or
 phone is still being tested** — whether the LLM writes good definitions, whether
 a real shop serves readable HTML to `fetch_page`, and whether the loop behaves
 on a real screen.
+
+## The Chrome extension — the other half of MOBIUS
+
+MOBIUS is not only this Android app. The same layer also exists as a **Chrome
+Extension** (Manifest V3) — the **Web/Chrome track** entry for Firebase
+#BuildHybridAI 2026. Repo: [unuserv01-lab/mobius-extension](https://github.com/unuserv01-lab/mobius-extension).
+
+**What it does:** a floating bubble + Side Panel in the browser, with the same
+Core Orchestrator, hybrid AI routing (Gemini Nano on-device first, cloud only
+when allowed) and permission gates. It summarises the active page, drafts smart
+replies on WhatsApp Web, searches prices (Shopee / Tokopedia skills), and since
+v9.2.4 it has the same self-growing agents (loop → skill, `fetch_page`,
+DynamicAgent).
+
+**Why the extension was built — three reasons:**
+
+1. **The phone is the remote control, the laptop is the worker.** The Android
+   phone alone cannot do heavy web work. Through the **laptop bridge** (a small
+   local server, `bridge/bridge.mjs`, port 8787), the phone sends a task —
+   e.g. "cari harga sepatu di Shopee" — and the extension running in the laptop's
+   Chrome claims it, runs it, and posts the result back. The phone you already
+   own becomes the remote for the browser you work in.
+2. **On-device Nano can actually run there.** Gemini Nano needs a capable
+   machine (Chrome 138+ with the Prompt API on desktop). The test Xiaomi has no
+   AICore, so Nano has never run on the phone. On a laptop with enough RAM/VRAM,
+   the extension is where the on-device promise is real — not a claim, but a
+   place where it can be tested.
+3. **The browser is where the web work happens.** Shopping, WhatsApp Web,
+   reading long pages — all of it lives in browser tabs, not in phone apps.
+   The extension puts the MOBIUS layer there, so the same assistant works
+   across the phone *and* the browser, with the same memory, permissions and
+   approval rules.
+
+In short: the app is MOBIUS on the phone you carry; the extension is MOBIUS in
+the browser you work in — and the bridge lets the phone drive the browser.
 
 ## Phone-test findings (29 Nov 2026, v9.2.4 on the test Xiaomi)
 
