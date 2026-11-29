@@ -21,11 +21,12 @@ only the entry point — the product is the layer behind it.
 
 ## Status — read this first
 
-**Built and running.** v4 was built 24 Nov 2026 (`assembleDebug`, ~1 min), APK 18.4 MB
-(SHA-256 `c5f7691d…`, package `com.mobius` v0.1.0, compileSdk 35, aapt2-verified).
-v3 is installed and running on a physical Xiaomi phone (all four capabilities ON:
-bubble, accessibility, notifications, usage access). v4 (below) is built and
-delivered, on-device testing pending.
+**Built and running.** Current version is **v9.2.4** (versionCode 15, APK ~62 MB,
+`assembleDebug` verified, `apksigner` SHA-256 `46a5…` — updates install over the
+previous version without uninstall). v9.2.4 adds self-growing agents (see below).
+The app is installed and running on a physical Xiaomi phone (bubble, accessibility,
+notifications, usage access all ON). Gemini Nano is **unavailable on the test
+Xiaomi** (no AICore) — it falls back to cloud when allowed.
 
 | Area | Status |
 |---|---|
@@ -38,6 +39,9 @@ delivered, on-device testing pending.
 | Cloud path | App Check **unenforced** (monitoring only; Google auto-enforces again 21 Jan 2027); model `gemini-3.8-flash`; last live test got a temporary Gemini 503 (free-tier overload), not an app bug |
 | Two-layer Tools + Skills (v4) | **Built**: 12 closed tool primitives (incl. swipe via `dispatchGesture`), JSON skills + `SkillRegistry` + deterministic `SkillRunner`, example skill `shopee_price_search` — end-to-end routing on a real device **untested** |
 | Voice input (v4) | **Built**: bubble mic button → Android `SpeechRecognizer` (free, id-ID) — on-device **untested** |
+| Multi-language output (v9.2.2) | **Built + tested on phone**: the language asked for in the command wins (e.g. "ringkas halaman ini menggunakan bahasa jepang" → Japanese summary), for summaries, WA replies and skill summaries. Static UI strings stay EN/ID. |
+| WA reply, open-chat fallback (v9.2.2–v9.2.3) | **Built + partly tested on phone**: with the watcher ON, replying falls back to the open WhatsApp chat when there is no recent notification; echo guard stops the model parroting a long message (200-char quote + regenerate-once + generic fallback). **Still failing on phone (29 Nov):** "no WhatsApp window found" when no WA chat is actually open and no recent notification exists — the fallback needs a real open WA chat (see *Phone-test findings*). |
+| Self-growing agents (v9.2.4) | **Built** (unit tests pass; phone test pending): loop → skill, `fetch_page` tool, DynamicAgent — see *Self-growing agents (v9.2.4)* below. |
 
 Build note: the build shell runs as root while `HOME=/home/hatch`, so Gradle must be
 told `export GRADLE_USER_HOME=/home/hatch/.gradle` (plus `JAVA_HOME` = JDK 21,
@@ -111,6 +115,68 @@ If Nano is unavailable: the log shows `blocked: Nano unavailable … cloud neede
 1. Bubble → Orchestrator. 2. Nano classifies intent (`reply_whatsapp`). 3. `ReplyTask` subagent reads the last WhatsApp notification (NotificationListener). 4. Drafts a reply (or uses your dictated words). 5. You approve it. 6. It fires the notification's own PendingIntent to open that exact chat, types the text and presses **Send** via the AccessibilityService, then checks the input box cleared. 7. It reports `Replied to X at HH:mm` and is destroyed. 8. The core stores that one line (TTL) and the bubble shows “Done”.
 
 Safety notes: the Send button is matched **only** if labelled Send/Kirim/Enviar/… (WhatsApp reuses that slot for the voice-message button, which must never be pressed). If anything is not found, nothing is sent and the bubble says why.
+
+## Self-growing agents (v9.2.4)
+
+MOBIUS can now grow new capabilities by itself. Behaviour lives in **data**, not in
+code: the LLM writes a definition, it is validated, and a generic engine runs it.
+No new agent class + rebuild is needed to add a capability.
+
+1. **Loop → skill.** When the planning loop finishes a new task successfully, the
+   Orchestrator asks: "Save how I did this as a skill?" The successful tool-call
+   trace is converted into a Skill definition (`LoopTraceToSkill.kt`) — typed values
+   become parameters, send-steps are marked risky so replay still asks approval —
+   and it is saved **only if you approve**. Next time the same request comes in, the
+   saved skill runs directly instead of re-planning from scratch.
+2. **Tool `fetch_page`.** Reads a web page directly over HTTP (`FetchPageTool.kt`) —
+   readable text (max 8.000 chars) + prices found (Rp/IDR/$/USD/€/£, ranges, max 20).
+   Use it when the screen reader cannot read a page (e.g. shopping sites like
+   Alibaba that draw their own interface). Read-only (GET only, http/https only,
+   15 s timeout, never throws). Registered in `SkillRunner` and `PlanningAgent`, so
+   skills and the planning loop can use it; the LLM tool lists in `PromptBuilder`
+   describe it.
+3. **DynamicAgent — generate a subagent.** Say **"buatkan agen pencari harga"**
+   and the LLM writes an agent definition (name, instructions, allowed tools, step
+   cap, trigger phrases) which is validated and stored
+   (`AgentDefinition.kt` + `AgentDefinitionStore`, persisted to
+   `dynamic_agents/definitions.json` so it survives restarts). The generic
+   `DynamicAgent` runs it with a ReAct loop (observe → one JSON step → execute →
+   observe), capped at the definition's max steps, aborting after 3 consecutive tool
+   failures. Tools outside the definition's allowed list are refused; sending a
+   message is never executed by the loop — it stops and reports that sending needs
+   your explicit confirmation. Invoke a saved agent by its trigger phrase, e.g.
+   "bandingkan harga sepatu".
+
+**Phrases that trigger "create a new agent"** (substring match, case-insensitive):
+"buatkan agen", "buat agen", "bikin agen", "buat subagent", "buatkan subagent",
+"bikin subagent", "agen baru", "subagent baru", "tambah agen", "buat agen baru",
+"create agent", "create a new agent", "new agent", "make an agent",
+"build an agent". Saying **"build agent" (without "an") does NOT match** — that
+is a known gap (see *Phone-test findings*); use "buatkan agen …" or
+"build an agent …" instead.
+
+**Honest limits:** all three are proven by unit tests in the VM (full suite
+189 tests, only the pre-existing ThemeTest fails) but **live behaviour on the
+phone is still being tested** — whether the LLM writes good definitions, whether
+a real shop serves readable HTML to `fetch_page`, and whether the loop behaves
+on a real screen.
+
+## Phone-test findings (29 Nov 2026, v9.2.4 on the test Xiaomi)
+
+1. **"balas pesan terakhir di halaman ini" → "no WhatsApp window found".**
+   The open-chat fallback only works when a WhatsApp chat is **actually open**
+   (a WA window exists in the accessibility tree) and the WA watcher is ON.
+   If you give the command from inside the MOBIUS app itself, with no WA chat
+   open and no notification in the last 10 minutes, MOBIUS has nothing to read
+   from — the error is accurate. Workaround: open the WA chat first (or wait for
+   a new WA message), then give the command.
+2. **"build agent untuk membalas pesan lintas aplikasi" → planning loop failed
+   on `com.miui.home` ("No text found on screen").** Root cause: "build agent"
+   is not in the create-agent phrase list (only "build an agent" is), so the
+   request was not routed to DynamicAgent create mode and fell through to the
+   planning loop — which then failed because the screen was the MIUI home
+   launcher, which exposes no readable text. The planning loop also fails on any
+   screen with no readable text (home screen, image-only pages).
 
 ## Build and run
 
