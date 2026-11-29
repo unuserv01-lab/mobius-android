@@ -43,9 +43,6 @@ Read this first. We separate what was run from what was only written.
 **Implemented, never run on a Nano-capable device:**
 - On-device inference through Firebase AI Logic (`OnDeviceAI`, locked to `ONLY_ON_DEVICE`), Nano triage, and the model download flow. The code compiles against the real SDK, but we have not seen Gemini Nano answer a prompt on any device. We do not claim it works.
 
-**Simulated:**
-- Router decisions for the four Nano states (available, downloadable, downloading, unavailable) are exercised in unit tests with fake providers. These tests do not call Firebase or Nano.
-
 **Experimental, not run in a browser:**
 - The Chrome extension builds and type-checks. It has not been loaded or run in Chrome, and on-device inference through it is untested.
 
