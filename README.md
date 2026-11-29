@@ -46,6 +46,8 @@ Read this first. We separate what was run from what was only written.
 **Experimental, not run in a browser:**
 - The Chrome extension builds and type-checks. It has not been loaded or run in Chrome, and on-device inference through it is untested.
 
+> **Companion Chrome extension (experimental):** MOBIUS also exists as a Manifest V3 Chrome extension: https://github.com/unuserv01-lab/mobius-extension. I built it for three reasons: Gemini Nano is easier to run on a capable desktop Chrome than on my phone (no AICore); the phone can hand heavy web tasks to a laptop through a small local bridge; and most web work happens in browser tabs. It builds and type-checks, but it has not been loaded or run in a browser, so on-device inference through it is untested. Details in the "Chrome Extension" section below.
+
 | Area | Status |
 |---|---|
 | Gradle scaffold, manifest, resources | **Built**, APK verified |
@@ -244,6 +246,8 @@ the browser you work in — and the bridge lets the phone drive the browser.
 5. In the app, walk through onboarding. **Sideloaded APK?** On Android 13+ open *App info → ⋮ → Allow restricted settings* before enabling Accessibility / Notification access.
 6. On a Nano-capable phone: Settings → *Check* → *Download Nano* if offered.
 7. Tap **Start bubble**, open WhatsApp contacts' conversation from another phone, then ask via the bubble.
+
+A source build is signed with a different debug key than the release APK, so uninstall the release APK before installing a source build.
 
 ## MVP scope
 

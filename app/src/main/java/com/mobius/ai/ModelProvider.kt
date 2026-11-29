@@ -14,7 +14,7 @@ import org.json.JSONObject
  * Routing order = list order: Gemini (built-in cloud, tried first by
  * [AIRouter] via CloudAI) → OpenRouter → Lebrel → custom entries in the
  * order they were added. A provider is SKIPPED when its toggle is OFF, when
- * it has no API key (except Gemini, which uses the Google account), or when
+ * it has no API key (except Gemini, which goes through Firebase AI Logic via CloudAI and needs no user API key), or when
  * its endpoint is blank.
  *
  * SECURITY: no API key is ever written in code or in the APK. Keys are typed
