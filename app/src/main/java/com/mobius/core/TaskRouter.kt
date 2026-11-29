@@ -1,12 +1,14 @@
 package com.mobius.core
 
+import com.mobius.agent.AgentDefinition
+import com.mobius.agent.AgentDefinitionStore
 import com.mobius.agent.TaskContext
 import com.mobius.ai.AIRouter
 import com.mobius.ai.PromptBuilder
 import org.json.JSONObject
 
 /** Which kind of temporary worker a request needs. */
-enum class AgentType { REPLY_WHATSAPP, CHAT, SKILL, SUMMARIZE_PAGE }
+enum class AgentType { REPLY_WHATSAPP, CHAT, SKILL, SUMMARIZE_PAGE, DYNAMIC }
 
 data class RoutedIntent(
     val type: AgentType,
@@ -18,6 +20,10 @@ data class RoutedIntent(
     val skillId: String? = null,
     /** Params for the skill, filled by the LLM (or the keyword heuristic fallback). */
     val skillParams: Map<String, String> = emptyMap(),
+    /** v9.2.4 — dynamic agent definition to run when type == DYNAMIC. */
+    val dynamicDefinition: AgentDefinition? = null,
+    /** v9.2.4 — the request asks to CREATE a new dynamic agent (no definition yet). */
+    val createDynamicAgent: Boolean = false,
 )
 
 /**
@@ -48,6 +54,28 @@ class TaskRouter(private val ai: AIRouter, private val registry: SkillRegistry) 
                 raw = "skill:${match.skill.id} (keyword score ${match.score})",
                 skillId = match.skill.id,
                 skillParams = params,
+            )
+        }
+        // v9.2.4 — dynamic agents: a request to CREATE a new agent ("buatkan
+        // agen ...") goes to DYNAMIC in create mode; a request matching a
+        // stored dynamic definition's triggers goes to DYNAMIC with that
+        // definition. Both are checked before the LLM classifier, exactly
+        // like skills — a stored dynamic agent is a first-class capability,
+        // not a fallback for when the classifier is confused.
+        if (isCreateAgentRequest(userText)) {
+            return RoutedIntent(
+                type = AgentType.DYNAMIC,
+                replyText = null,
+                raw = "dynamic:create",
+                createDynamicAgent = true,
+            )
+        }
+        AgentDefinitionStore.match(userText)?.let { def ->
+            return RoutedIntent(
+                type = AgentType.DYNAMIC,
+                replyText = null,
+                raw = "dynamic:${def.name}",
+                dynamicDefinition = def,
             )
         }
         val response = ai.generate(taskId, PromptBuilder.intentPrompt(userText, ctx), heavyHint)
@@ -97,6 +125,26 @@ class TaskRouter(private val ai: AIRouter, private val registry: SkillRegistry) 
 
     private companion object {
         val FILLER_WORDS = setOf("di", "ke", "dari", "tolong", "dong", "ya", "please", "cari", "cek", "harga", "bandingkan")
+
+        /**
+         * v9.2.4 — phrases that ask to CREATE a new dynamic agent ("buatkan
+         * agen pencari harga"). Substring match on the lowercased request,
+         * same heuristic style as the summarize phrases below. "pakai agen X"
+         * (use an agent) is deliberately NOT here — that is a stored-
+         * definition match, handled by [AgentDefinitionStore.match].
+         */
+        val CREATE_AGENT_PHRASES = listOf(
+            "buatkan agen", "buat agen", "bikin agen", "buat subagent", "buatkan subagent",
+            "bikin subagent", "agen baru", "subagent baru", "tambah agen",
+            "create agent", "create a new agent", "new agent", "make an agent",
+            "build an agent", "buat agen baru",
+        )
+    }
+
+    /** True when the request asks to create (not use) a new dynamic agent. */
+    private fun isCreateAgentRequest(userText: String): Boolean {
+        val t = userText.lowercase()
+        return CREATE_AGENT_PHRASES.any { it in t }
     }
 
     private fun parse(raw: String, userText: String): RoutedIntent = try {

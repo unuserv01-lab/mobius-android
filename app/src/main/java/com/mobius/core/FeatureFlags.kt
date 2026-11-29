@@ -14,7 +14,10 @@ private val Context.featureFlagsDataStore: DataStore<Preferences> by preferences
 /**
  * v6 Step 0 — single source of truth for feature flags.
  *
- * Every v6 feature is built behind one of these flags, default ON. A flag OFF must mean
+ * Every v6 feature is built behind one of these flags, default ON — EXCEPT
+ * [FeatureFlag.WA_WATCHER], which defaults OFF (opt-in): the WA watcher only
+ * runs when Tuan turns it on, so WhatsApp notifications are never captured or
+ * acted on unless he activates the watcher. A flag OFF must mean
  * "v5 behavior exactly": flags only gate NEW behavior that other v6 workstreams add.
  * This class itself changes no existing behavior — it only stores and reads flags.
  *
@@ -49,11 +52,20 @@ class FeatureFlags(context: Context) {
     private val appContext = context.applicationContext
     private val store: DataStore<Preferences> get() = appContext.featureFlagsDataStore
 
-    /** True when the flag is enabled; defaults to TRUE for every flag when nothing is stored. */
+    /**
+     * True when the flag is enabled. Defaults to TRUE for every flag when nothing is
+     * stored — EXCEPT [FeatureFlag.WA_WATCHER], which defaults to FALSE (opt-in):
+     * the WA watcher only runs when Tuan explicitly turns it on.
+     */
     fun isEnabled(flag: FeatureFlag): Flow<Boolean> =
-        store.data.map { it[booleanPreferencesKey(flag.name)] ?: true }
+        store.data.map { it[booleanPreferencesKey(flag.name)] ?: (flag !in DEFAULT_OFF) }
 
     suspend fun setEnabled(flag: FeatureFlag, enabled: Boolean) {
         store.edit { it[booleanPreferencesKey(flag.name)] = enabled }
+    }
+
+    companion object {
+        /** Flags that default to OFF (opt-in) instead of the usual default ON. */
+        private val DEFAULT_OFF = setOf(FeatureFlag.WA_WATCHER)
     }
 }

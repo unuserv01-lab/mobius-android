@@ -1,15 +1,26 @@
 package com.mobius.ui
 
+import android.provider.ContactsContract
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -19,6 +30,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.mobius.MobiusApp
 import com.mobius.core.FeatureFlag
@@ -43,16 +56,37 @@ fun WatcherRulesSection(app: MobiusApp) {
     val scope = rememberCoroutineScope()
     val rulesStore = remember(app) { WatcherRules(app) }
     val rules by rulesStore.observeRules().collectAsState(initial = emptyList())
-    val watcherOn by app.featureFlags.isEnabled(FeatureFlag.WA_WATCHER).collectAsState(initial = true)
+    val watcherOn by app.featureFlags.isEnabled(FeatureFlag.WA_WATCHER).collectAsState(initial = false)
     val pendingDrafts by WatcherPendingDrafts.drafts.collectAsState()
 
     var name by remember { mutableStateOf("") }
     var matchText by remember { mutableStateOf("") }
-    var sender by remember { mutableStateOf("") }
+    // v9.2 — one rule can cover several contacts: the chosen sender names, shown as chips.
+    var senders by remember { mutableStateOf(listOf<String>()) }
+    var senderInput by remember { mutableStateOf("") }
     var replyTemplate by remember { mutableStateOf("") }
     var autoSend by remember { mutableStateOf(false) }
     var formError by remember { mutableStateOf<String?>(null) }
     var formNote by remember { mutableStateOf<String?>(null) }
+
+    // Adds a typed name as a chip (skips blanks and duplicates).
+    fun addTypedSender() {
+        val typed = senderInput.trim()
+        if (typed.isNotEmpty() && typed !in senders) senders = senders + typed
+        senderInput = ""
+    }
+
+    // (+) button: opens the Android contacts picker. PickContact grants access to the
+    // picked contact only, so no READ_CONTACTS permission is needed.
+    val context = LocalContext.current
+    val pickContact = rememberLauncherForActivityResult(ActivityResultContracts.PickContact()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val picked = context.contentResolver.query(
+            uri, arrayOf(ContactsContract.Contacts.DISPLAY_NAME), null, null, null,
+        )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+            ?.trim().orEmpty()
+        if (picked.isNotEmpty() && picked !in senders) senders = senders + picked
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
@@ -117,8 +151,8 @@ fun WatcherRulesSection(app: MobiusApp) {
                 Text(
                     strings.watcher.watcherMatchPrefix +
                         (if (rule.matchText.isNotBlank()) strings.watcher.watcherMatchText.format(rule.matchText) else "") +
-                        (if (rule.matchText.isNotBlank() && rule.sender.isNotBlank()) " + " else "") +
-                        (if (rule.sender.isNotBlank()) strings.watcher.watcherMatchSender.format(rule.sender) else ""),
+                        (if (rule.matchText.isNotBlank() && rule.senders.isNotEmpty()) " + " else "") +
+                        (if (rule.senders.isNotEmpty()) strings.watcher.watcherMatchSender.format(rule.senders.joinToString(", ")) else ""),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -156,11 +190,49 @@ fun WatcherRulesSection(app: MobiusApp) {
             label = { Text(strings.watcherForm.watcherMatchLabel) },
             modifier = Modifier.fillMaxWidth(), singleLine = true,
         )
-        OutlinedTextField(
-            value = sender, onValueChange = { sender = it },
-            label = { Text(strings.watcherForm.watcherSenderLabel) },
-            modifier = Modifier.fillMaxWidth(), singleLine = true,
-        )
+        // ---- senders: one rule can cover several contacts ----
+        // Chosen names as removable chips.
+        if (senders.isNotEmpty()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+            ) {
+                senders.forEach { senderName ->
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+                        ) {
+                            Text(senderName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+                            TextButton(
+                                onClick = { senders = senders - senderName },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) { Text("×", style = MaterialTheme.typography.bodySmall) }
+                        }
+                    }
+                }
+            }
+        }
+        // Type a name manually (Done on the keyboard adds it as a chip),
+        // or tap (+) to pick a contact from the contacts app.
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = senderInput, onValueChange = { senderInput = it },
+                label = { Text(strings.watcherForm.watcherSenderLabel) },
+                modifier = Modifier.weight(1f), singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { addTypedSender() }),
+            )
+            OutlinedButton(
+                onClick = { pickContact.launch(null) },
+                modifier = Modifier.padding(start = 8.dp),
+            ) { Text("+") }
+        }
         OutlinedTextField(
             value = replyTemplate, onValueChange = { replyTemplate = it },
             label = { Text(strings.watcherForm.watcherReplyLabel) },
@@ -178,8 +250,12 @@ fun WatcherRulesSection(app: MobiusApp) {
         formError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         formNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         GradientButton(onClick = {
+            // A name still typed in the field (not yet confirmed as a chip) counts too,
+            // so nothing the user typed is silently lost.
+            val pending = senderInput.trim()
+            val allSenders = if (pending.isNotEmpty() && pending !in senders) senders + pending else senders
             scope.launch {
-                val created = rulesStore.addRule(name, matchText, sender, replyTemplate, autoSend)
+                val created = rulesStore.addRule(name, matchText, allSenders, replyTemplate, autoSend)
                 if (created == null) {
                     formNote = null
                     formError = strings.watcherForm.watcherFormError
@@ -187,7 +263,7 @@ fun WatcherRulesSection(app: MobiusApp) {
                     formError = null
                     formNote = strings.watcherForm.watcherRuleCreated.format(created.name) +
                         (if (created.autoSend) strings.watcherForm.watcherRuleCreatedAuto else strings.watcherForm.watcherRuleCreatedDraft)
-                    name = ""; matchText = ""; sender = ""; replyTemplate = ""; autoSend = false
+                    name = ""; matchText = ""; senders = emptyList(); senderInput = ""; replyTemplate = ""; autoSend = false
                 }
             }
         }) { Text(strings.watcherForm.watcherAddButton) }

@@ -114,7 +114,7 @@ object Verification {
     val MUTATING_TOOLS: Set<String> = setOf(
         "launchApp", "tapText", "type", "submit", "scroll", "swipe", "back", "home",
         "gmailSend", "calendarCreate", "browserNavigate",
-        "writeFileScoped", "runCommand", "setAlarm",
+        "writeFileScoped", "runCommand", "setAlarm", "setAlarmUi",
     )
 
     /** Tunggu sampai [text] muncul di layar (contains, case-insensitive). */

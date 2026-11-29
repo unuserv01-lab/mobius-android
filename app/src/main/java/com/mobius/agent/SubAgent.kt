@@ -13,6 +13,8 @@ data class TaskContext(
     val userText: String,
     val foregroundApp: String?,
     val recentNotifications: List<CapturedNotification>,
+    /** True when the WA watcher flag is ON; false means no WhatsApp notification may be used. */
+    val waWatcherOn: Boolean = true,
     val time: String,
     val recentTasks: List<String>,
 )
@@ -43,7 +45,7 @@ interface AgentTools {
     val executor: ActionExecutor?
 
     /** UI language for this task's agent messages (v7.4). Default ID; the core overrides it. */
-    val language: AppLanguage get() = AppLanguage.ID
+    val language: AppLanguage get() = AppLanguage.EN // v9.0 default
 
     /** Short progress text shown next to the bubble. */
     fun status(message: String)

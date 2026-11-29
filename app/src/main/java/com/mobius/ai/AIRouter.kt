@@ -1,6 +1,5 @@
 package com.mobius.ai
 
-import com.mobius.core.AppConfig
 import com.mobius.core.MemoryStore
 import com.mobius.core.PermissionManager
 import kotlinx.coroutines.CancellationException
@@ -40,7 +39,7 @@ class AIRouter(
     private val cloud: CloudAI,
     private val permissions: PermissionManager,
     private val memory: MemoryStore,
-    private val openRouter: OpenRouterAI,
+    private val chatAi: OpenAiCompatibleAI,
 ) {
     suspend fun generate(
         taskId: String,
@@ -92,28 +91,34 @@ class AIRouter(
         // v7.2: on ANY Gemini failure (timeout or error), try the OpenRouter fallback
         // ONCE — but only when Tuan stored a key. No key = exactly the v7.1 behavior
         // (the original Gemini exception escapes to the normal outcome path).
+        // v8.8: the same idea, generalized to the whole Models list — try each
+        // provider in stored order (OpenRouter → Lebrel → custom entries),
+        // skipping any that is OFF, has no key, or has no endpoint. Behaviour
+        // is unchanged when all toggles are ON and only OpenRouter has a key.
         try {
             val text = cloud.generate(prompt)
             return record(taskId, MODEL_CLOUD, "$cloudReason -> cloud (allowed by user)", text)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val key = permissions.getOpenRouterApiKey()
-            if (key.isBlank()) throw e
-            val model = permissions.getOpenRouterModel()
-                .ifBlank { AppConfig.DEFAULT_OPENROUTER_MODEL }
-            try {
-                val text = openRouter.generate(prompt, key, model)
-                return record(
-                    taskId, MODEL_OPENROUTER,
-                    "Gemini failed (${e.message?.take(80)}) -> OpenRouter $model", text,
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (oe: Exception) {
-                log(taskId, MODEL_OPENROUTER, "OpenRouter $model failed: ${oe.message?.take(80)}")
-                throw e // original Gemini failure: v7.1 outcome message, unchanged
+            val chain = ModelProvider.fallbackChain(permissions.getModelProviders())
+            for (provider in chain) {
+                try {
+                    val text = chatAi.generate(
+                        prompt, provider.apiKey, provider.model, provider.endpoint, provider.displayName,
+                    )
+                    return record(
+                        taskId, providerLabel(provider),
+                        "Gemini failed (${e.message?.take(80)}) -> ${provider.displayName} ${provider.model}", text,
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (pe: Exception) {
+                    log(taskId, providerLabel(provider), "${provider.displayName} ${provider.model} failed: ${pe.message?.take(80)}")
+                    // try the next provider in the chain
+                }
             }
+            throw e // all fallbacks failed (or none configured): v7.1 outcome message, unchanged
         }
     }
 
@@ -166,6 +171,14 @@ class AIRouter(
         const val MODEL_ON_DEVICE = "on-device (Gemini Nano)"
         const val MODEL_CLOUD = "cloud (Gemini)"
         const val MODEL_OPENROUTER = "openrouter"
+        const val MODEL_LEBREL = "lebrel"
         const val MODEL_BLOCKED = "blocked"
+
+        /**
+         * Routing-log label for a fallback provider: the stable id for
+         * built-ins ("openrouter", "lebrel"), the display name for customs.
+         */
+        fun providerLabel(provider: ModelProvider): String =
+            if (provider.builtin) provider.id else provider.displayName
     }
 }

@@ -37,7 +37,15 @@ class ContextManager(
         val foreground = (if (status.usageStats) foregroundFromUsageStats() else null)
             ?: MobiusAccessibilityService.lastPackage // fallback when Usage access is denied
 
-        val notifications = if (status.notificationListener) NotificationCache.recent() else emptyList()
+        // WA notifications only reach a task while the WA watcher is ON: with the
+        // watcher off, no WhatsApp message (even one cached before it was turned
+        // off) may feed a reply. A flag read that fails behaves as ON (the default).
+        val watcherOn = runCatching { flags.isEnabled(FeatureFlag.WA_WATCHER).first() }
+            .getOrDefault(true)
+        val notifications = if (status.notificationListener) {
+            NotificationCache.recent()
+                .filter { watcherOn || it.packageName !in AppConfig.WHATSAPP_PACKAGES }
+        } else emptyList()
 
         val time = SimpleDateFormat("EEE yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
 
@@ -46,6 +54,7 @@ class ContextManager(
             userText = userText,
             foregroundApp = foreground,
             recentNotifications = notifications,
+            waWatcherOn = watcherOn,
             time = time,
             recentTasks = relevantMemories(userText, 3),
         )

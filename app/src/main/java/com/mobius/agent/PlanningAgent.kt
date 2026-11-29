@@ -13,6 +13,7 @@ import com.mobius.core.RoutedIntent
 import com.mobius.core.StepResult
 import com.mobius.core.Tool
 import com.mobius.core.ToolResult
+import com.mobius.ui.AppLanguage
 import com.mobius.ui.stringsFor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -47,7 +48,17 @@ import org.json.JSONObject
  * The loop never writes memory itself (P5): it reports [steps]/[gateDecisions] and the
  * Orchestrator persists them into the v5 task trail via MemoryStore.recordTrail().
  *
- * CODE AGENT SEAM: a step with tool "code" is handed to [codeExecutor] when one was
+ * v8.6 EARLY-STOP / DONE-GATE (26 Nov 2026, bug "buka WhatsApp" loop muter):
+ * after a tool step SUCCEEDS, [GoalChecker] checks WITHOUT asking the LLM
+ * whether the task goal is already achieved — currently only for a pure
+ * open-app task whose target package is verified foreground (launchApp
+ * itself verifies that within 3s, fail-closed — v7.8 — plus an independent
+ * foreground re-check here). The same check runs once BEFORE the loop, so
+ * an already-open target app answers at once with zero LLM calls. Anything
+ * the gate is unsure about returns false and the loop runs exactly as
+ * before: cap 15, timeout 5 menit, 3 kegagalan beruntun, guard v8.1
+ * untouched. Multi-step tasks never early-stop (see GoalChecker).
+ * * CODE AGENT SEAM: a step with tool "code" is handed to [codeExecutor] when one was
  * supplied (the Orchestrator builds it by reflection over agent.CodeAgent, which another
  * v6 workstream owns — see Orchestrator.buildCodeExecutor). When no executor is present
  * the step fails honestly ("Code agent not available yet") instead of pretending to code.
@@ -83,6 +94,15 @@ class PlanningAgent(
     val steps = mutableListOf<StepResult>()
     val gateDecisions = mutableListOf<GateDecisionRecord>()
 
+    /**
+     * v9.2.4 (Fitur 1) — jejak eksekusi tool loop ini (sukses + gagal), untuk
+     * ditawarkan jadi skill kalau loop berhasil. Diisi HANYA di jalur eksekusi
+     * tool Layer-1 di bawah (langkah "code", gate, dan observasi tidak masuk).
+     * Orchestrator membacanya setelah run() sukses; loop sendiri tidak
+     * pernah memakai jejak ini untuk mengambil keputusan.
+     */
+    val loopTrace = mutableListOf<LoopTraceStep>()
+
     /** v8.1 — per-run anti-loop guards (repeat / no-effect / error). Additive only: the
      *  3-strike abort, 15-step cap and 5-minute timeout below are untouched. */
     private val guards = ExecutionGuards()
@@ -99,6 +119,17 @@ class PlanningAgent(
         val history = mutableListOf<String>()
         var lastTypedText: String? = null
         var consecutiveFailures = 0
+
+        // --- v8.6 early-stop (pre-loop): the target app is ALREADY foreground,
+        // so there is nothing to plan — answer at once, zero LLM calls. Only
+        // fires for a pure open-app task and only on LIVE reader confirmation
+        // (reader null = no pre-stop, loop runs as before). ---
+        GoalChecker.pureOpenAppTarget(ctx.userText)?.let { targetPkg ->
+            if (tools.reader?.currentPackage() == targetPkg) {
+                val display = KnownApps.displayName(targetPkg) ?: targetPkg
+                return AgentResult(true, openAppDoneMessage(display))
+            }
+        }
 
         var screenSummary = observe(tool, ctx)
         for (index in 0 until maxSteps) {
@@ -250,12 +281,35 @@ class PlanningAgent(
             }
             val duration = SystemClock.elapsedRealtime() - started
             record(index, toolName, result.success, result.message, duration)
+            // v9.2.4 (Fitur 1) — tangkap jejak untuk dibuat skill: argumen
+            // EFEKTIF saat eksekusi (callTool menyuntikkan paket foreground
+            // bila LLM tidak menyebutkannya), supaya langkah skill bisa
+            // diputar ulang apa adanya. Hanya eksekusi tool Layer-1 yang
+            // dicatat di sini; "code", gate, dan observasi tidak masuk.
+            // Converter (LoopTraceToSkill) hanya memakai langkah yang sukses.
+            val effectiveArgs =
+                if (!pkg.isNullOrBlank() && "package" !in args) args + ("package" to pkg) else args
+            loopTrace += LoopTraceStep(toolName, effectiveArgs.toMap(), result.success)
             history += "Step ${index + 1}: $toolName(${describeArgs(args)}) -> ${result.message.take(200)}"
             if (toolName == "type" && result.success) lastTypedText = args["text"]
             if (result.success) {
                 consecutiveFailures = 0
             } else if (++consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
                 return AgentResult(false, failureMessage(toolName, args, result))
+            }
+            // --- v8.6 early-stop (post-step): the step just succeeded — check
+            // WITHOUT asking the LLM whether the goal is already achieved.
+            // Only a pure open-app task whose target package is verified
+            // foreground stops here; anything else continues the loop exactly
+            // as before (multi-step tasks, other tools, other apps). ---
+            if (GoalChecker.isOpenAppGoalAchieved(
+                    ctx.userText, toolName, args, result.success,
+                    tools.reader?.currentPackage(),
+                )
+            ) {
+                val display = KnownApps.displayName(args["package"].orEmpty())
+                    ?: args["package"].orEmpty()
+                return AgentResult(true, openAppDoneMessage(display))
             }
             // Observe again for the next iteration (also under the screen lock).
             screenSummary = observe(tool, ctx)
@@ -294,7 +348,15 @@ class PlanningAgent(
         val pkg = currentPackage(ctx) ?: return "No app in foreground (screen unreadable)."
         return try {
             screenLock.withLock {
-                val r = tool.readScreen(pkg, 100)
+                // (v7.9-repair) r.message is now the enriched, relevance-
+                // compressed snapshot (Tool.readScreen: up to 4000 chars,
+                // editable/clickable + visible text first, deduped, with
+                // total/shown/truncated counts in the header) — NOT the old
+                // 10-texts/500-chars fragment. Limit 200 nodes (was 100):
+                // the observation the model plans from must cover the screen,
+                // and the compression, not the node cap, is what bounds the
+                // prompt. ToolResult.data still carries the indexed lines.
+                val r = tool.readScreen(pkg, 200)
                 if (r.success) "App $pkg — ${r.message}" else "App $pkg — screen unreadable: ${r.message}"
             }
         } catch (e: CancellationException) {
@@ -308,6 +370,11 @@ class PlanningAgent(
     private fun currentPackage(ctx: TaskContext): String? =
         ctx.foregroundApp?.takeIf { it.isNotBlank() }
             ?: tools.reader?.currentPackage()?.takeIf { it.isNotBlank() }
+
+    /** v8.6 — success message for a completed open-app task, in the task language. */
+    private fun openAppDoneMessage(displayName: String): String =
+        if (tools.language == AppLanguage.ID) "$displayName sudah terbuka."
+        else "$displayName is now open."
 
     /** A step counts as "sending" when it presses a Send/Kirim button or submits in a chat app. */
     private fun isSendStep(toolName: String, args: Map<String, String>, pkg: String?): Boolean = when {
@@ -338,6 +405,10 @@ class PlanningAgent(
             "home" -> tool.home()
             "wait" -> tool.waitMs(a["ms"]?.toLongOrNull() ?: 1_000)
             "waitForText" -> tool.waitForText(a.require("package"), a.require("text"), a["timeoutMs"]?.toLongOrNull() ?: 5_000)
+            // (v9.2.4) fetch_page: baca halaman web langsung (GET) — tidak butuh
+            // Tool layar, jadi argumen "package" diabaikan. Untuk halaman yang
+            // tidak terbaca lewat aksesibilitas (Alibaba, WebView).
+            "fetch_page" -> FetchPageTool.fetch(a.require("url"))
             else -> ToolResult(false, "Unknown tool: $name")
         }
     }
@@ -399,6 +470,8 @@ class PlanningAgent(
         val KNOWN_TOOLS = setOf(
             "launchApp", "tapText", "type", "submit", "readScreen", "findText", "extract",
             "scroll", "swipe", "back", "home", "wait", "waitForText",
+            // (v9.2.4) fetch_page: baca halaman web langsung, tanpa layar.
+            "fetch_page",
         )
         val SEND_LABELS = setOf("send", "kirim", "enviar", "envoyer", "senden", "invia")
     }

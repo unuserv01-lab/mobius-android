@@ -2,13 +2,16 @@ package com.mobius.core
 
 import android.content.Context
 import android.os.SystemClock
+import android.util.Log
 import com.mobius.accessibility.ActionExecutor
 import com.mobius.accessibility.MobiusAccessibilityService
 import com.mobius.accessibility.ScreenReader
+import com.mobius.agent.AgentDefinitionStore
 import com.mobius.agent.AgentFactory
 import com.mobius.agent.AgentResult
 import com.mobius.agent.AgentTools
 import com.mobius.agent.CodeAgent
+import com.mobius.agent.LoopTraceToSkill
 import com.mobius.agent.Orchestration
 import com.mobius.agent.PlanningAgent
 import com.mobius.agent.SubAgent
@@ -29,6 +32,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -93,6 +97,13 @@ class Orchestrator(
     // --- v8.1: approval bertier + grants yang diingat ---
     /** Grants yang diingat di perangkat ini (FOREVER di DataStore, CHAT di memori). */
     val approvalGrants = ApprovalGrants(context)
+
+    init {
+        // v9.2.4 — dynamic agent definitions persist across restarts.
+        AgentDefinitionStore.setPersistenceFile(
+            File(context.filesDir, "dynamic_agents/definitions.json"),
+        )
+    }
 
     /**
      * Id sesi chat untuk scope CHAT. Satu id per instance Orchestrator
@@ -184,7 +195,7 @@ class Orchestrator(
     private val screenLock = Mutex()
 
     /** (E) Task queue + worker pool. Workers live as long as the app process. */
-    private val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CrashReporter.coroutineHandler(context))
     private val taskChannel = Channel<QueuedTask>(Channel.UNLIMITED)
     private val workersStarted = AtomicBoolean(false)
 
@@ -236,6 +247,13 @@ class Orchestrator(
                         // ends the worker at the next channel receive.
                     } catch (e: Exception) {
                         q.done.complete(TaskOutcome(false, "Something went wrong: ${e.message ?: e.javaClass.simpleName}"))
+                    } catch (e: Throwable) {
+                        // (v8.3 hardening) Errors (e.g. StackOverflowError) used to escape
+                        // this worker and kill the whole process. Treat them exactly like
+                        // Exception above: an honest failure, not a silent success.
+                        // CancellationException is an Exception, so it is already caught by
+                        // the first branch and can never reach here.
+                        q.done.complete(TaskOutcome(false, "Something went wrong: ${e.message ?: e.javaClass.simpleName}"))
                     }
                 }
             }
@@ -276,8 +294,54 @@ class Orchestrator(
         // supaya perintah lokal tidak pernah memakan panggilan model atau
         // dicuri skill laptop. parseLocalLaunch mengembalikan null bila ini
         // bukan perintah buka-aplikasi-lokal; routing lama jalan seperti biasa.
-        parseLocalLaunch(text)?.let { packageName ->
-            return runLocalLaunch(taskId, text, packageName, hooks)
+        // (Workstream 4) parseLocalLaunch kini suspend + mengembalikan
+        // LocalLaunchParse: Launch / LaunchAndContinue (v8.6) / Ambiguous /
+        // NotLocal. Trace baris 1 (RoutingTrace) dicatat untuk SEMUA perintah
+        // buka — termasuk yang jatuh ke routing normal — supaya jalurnya bisa
+        // dibuktikan dari Logcat.
+        if (RoutingTrace.isOpenCommand(text)) {
+            val skillMatch = runCatching { skillRegistry.match(text) }.getOrNull()
+            when (val parsed = parseLocalLaunch(text)) {
+                is LocalLaunchParse.Launch -> {
+                    RoutingTrace.logOpenCommand(
+                        taskId, "LOCAL:${parsed.packageName}", parsed.appName,
+                        skillMatch?.skill?.id, skillMatch?.score, parsed.packageName,
+                    )
+                    return runLocalLaunch(taskId, text, parsed.packageName, hooks, parsed.displayLabel)
+                }
+                is LocalLaunchParse.LaunchAndContinue -> {
+                    RoutingTrace.logOpenCommand(
+                        taskId, "LOCAL:${parsed.packageName}", parsed.appName,
+                        skillMatch?.skill?.id, skillMatch?.score, parsed.packageName,
+                    )
+                    // (v8.6) Buka aplikasinya dulu lewat jalur lokal (gate +
+                    // approval + launch terverifikasi sama seperti Launch),
+                    // lalu lanjutkan sisa perintah lewat routing normal.
+                    // Bila launch gagal/ditolak, sisanya TIDAK dijalankan.
+                    val launchOutcome = runLocalLaunch(taskId, text, parsed.packageName, hooks, parsed.displayLabel)
+                    if (!launchOutcome.success) return launchOutcome
+                    val restOutcome = executeSingle(taskId, parsed.remainder, hooks, allowOrchestration = false)
+                    val combined = (launchOutcome.message + "\n" + restOutcome.message).trim()
+                    return TaskOutcome(restOutcome.success, combined)
+                }
+                is LocalLaunchParse.Ambiguous -> {
+                    RoutingTrace.logOpenCommand(
+                        taskId,
+                        "AMBIGUOUS:${parsed.candidates.joinToString("|") { it.label }}",
+                        parsed.appName, skillMatch?.skill?.id, skillMatch?.score, null,
+                    )
+                    return finish(
+                        taskId, "LocalLaunch", text,
+                        TaskOutcome(false, ambiguousLaunchMessage(parsed)), emptyList(),
+                    )
+                }
+                is LocalLaunchParse.NotLocal -> {
+                    RoutingTrace.logOpenCommand(
+                        taskId, "NOT_LOCAL", parsed.appName,
+                        skillMatch?.skill?.id, skillMatch?.score, null,
+                    )
+                }
+            }
         }
 
         // (L) Nano triage — skipped when the flag is OFF or Nano is unavailable.
@@ -368,25 +432,230 @@ class Orchestrator(
     // loop / skill laptop) seperti sebelumnya.
 
     /**
-     * Pure parse: "buka <nama aplikasi>" -> package, atau null bila ini BUKAN
-     * perintah buka-aplikasi-lokal (lanjut ke routing normal).
-     * - Penanda laptop ("di laptop"/"di komputer"/"di pc"/"on laptop"/"on pc")
-     *   selalu menang: perintah itu ke skill bridge, bukan jalur ini.
-     * - Kata kerja pembuka: "buka" (toleran typo "bukaa"/"bukaaa"), "bukakan",
-     *   "open", dengan awalan sopan "tolong " opsional.
-     * - Nama harus PERSIS nama/alias KnownApps ("youtube", "yt", "google calendar",
-     *   "brave"); situs/URL (mengandung '.' atau '/') bukan jalur ini.
+     * Workstream 4 — hasil parse perintah buka-aplikasi-lokal.
+     *  - [Launch]: satu package pasti — jalankan.
+     *  - [LaunchAndContinue] (v8.6): "buka <app> <perintah lanjutan>" —
+     *    aplikasi dibuka lokal dulu, sisanya lanjut ke routing normal.
+     *  - [Ambiguous]: dua atau lebih aplikasi cocok — JANGAN tebak; tanya pengguna.
+     *  - [NotLocal]: bukan perintah buka lokal (penanda laptop / bukan kata
+     *    kerja buka / nama bukan aplikasi) — lanjut ke routing normal.
      */
-    private fun parseLocalLaunch(text: String): String? {
-        val t = text.trim().lowercase().removePrefix("tolong ").trim()
-        if (LAPTOP_MARKERS.any { it in t }) return null
-        val name = OPEN_VERB_REGEX.find(t)?.groupValues?.getOrNull(2)?.trim().orEmpty()
-            .removePrefix("aplikasi ").trim()
-        if (name.isEmpty()) return null
-        if ('.' in name || '/' in name || name.startsWith("http")) return null
-        // resolvePackage TANPA taskText = hanya nama/alias persis; "jam 7" atau
-        // "youtube.com" tidak menebak — jatuh ke jalur lama.
-        return KnownApps.resolvePackage(name)
+    private sealed class LocalLaunchParse {
+        data class Launch(val packageName: String, val appName: String, val displayLabel: String) : LocalLaunchParse()
+        /**
+         * (v8.6) "buka <app> <perintah lanjutan>": aplikasi di awal perintah
+         * resolve, sisanya perintah lanjutan (diawali kata kerja aksi).
+         * Aplikasi dibuka lokal dulu; sisanya lanjut ke routing normal.
+         */
+        data class LaunchAndContinue(val packageName: String, val appName: String, val displayLabel: String, val remainder: String) : LocalLaunchParse()
+        data class Ambiguous(val appName: String, val candidates: List<InstalledApp>) : LocalLaunchParse()
+        data class NotLocal(val appName: String? = null) : LocalLaunchParse()
+    }
+
+    /**
+     * Pure parse: "buka <nama aplikasi>" -> [LocalLaunchParse], atau NotLocal
+     * bila ini BUKAN perintah buka-aplikasi-lokal (lanjut ke routing normal).
+     * - Penanda laptop ("di laptop"/"di komputer"/"di pc"/"on laptop"/"on pc",
+     *   plus kata "laptop"/"komputer"/"pc" berdiri sendiri) selalu menang:
+     *   perintah itu ke skill bridge, bukan jalur ini. Dicek pada teks penuh
+     *   SEBELUM normalisasi apa pun.
+     * - Kata kerja pembuka: "buka" (toleran typo "bukaa"/"bukaaa"), "bukakan",
+     *   "bukain", "open", dengan kata pengisi di awal ("coba", "tolong",
+     *   "bantu") yang dihapus berulang sebelum regex — v8.3.
+     * - Kata pengisi di akhir dihapus ("dong", "ya", "sekarang", "aja", "dulu")
+     *   dan "aplikasi "/"app "/"apk " di depan nama dihapus
+     *   ("buka app youtube", v8.3).
+     * - Resolusi nama: scan AppRegistry dulu ([resolveLocalApp]) — KnownApps
+     *   hanya fallback. Situs/URL (mengandung '.' atau '/') bukan jalur ini.
+     * - (v8.6) "buka <app> <perintah lanjutan>": bila nama-penuh tidak
+     *   resolve, awalan kata terpanjang dicoba sebagai nama aplikasi
+     *   ([resolveLocalLaunchPrefix]) — diterima hanya bila sisanya diawali
+     *   kata kerja aksi (FOLLOWUP_VERBS) — supaya "buka wa kirim ..." tidak
+     *   jatuh ke planning hanya karena alias "wa" bukan nama lengkap.
+     *
+     * Workstream 4: fungsi ini suspend karena resolusi memakai scan
+     * PackageManager. JANGAN tambah hotfix duplikat untuk "buka YouTube":
+     * perintah itu sudah ditangani di sini — bila masih salah arah,
+     * buktinya ada di RoutingTrace (Logcat tag MobiusRouting), bukan di
+     * tambalan baru.
+     */
+    private suspend fun parseLocalLaunch(text: String): LocalLaunchParse {
+        var t = text.trim().lowercase()
+        // v8.3 — kata pengisi di awal ("coba", "tolong", "bantu") dihapus
+        // berulang sebelum regex, jadi "coba buka app YouTube" masuk jalur lokal.
+        var stripped: Boolean
+        do {
+            stripped = false
+            for (filler in LEADING_FILLERS) {
+                if (t.startsWith("$filler ")) {
+                    t = t.removePrefix("$filler ").trim()
+                    stripped = true
+                }
+            }
+        } while (stripped)
+        if (hasLaptopMarker(t)) return LocalLaunchParse.NotLocal()
+        val rawName = OPEN_VERB_REGEX.find(t)?.groupValues?.getOrNull(2)?.trim().orEmpty()
+        if (rawName.isEmpty()) return LocalLaunchParse.NotLocal()
+        val name = normalizeOpenName(rawName)
+        if (name.isEmpty()) return LocalLaunchParse.NotLocal()
+        if ('.' in name || '/' in name || name.startsWith("http")) return LocalLaunchParse.NotLocal(name)
+        // (v8.6) Satu scan untuk semua langkah resolusi di bawah.
+        val registry = AppRegistry(context)
+        val apps = runCatching { registry.scanInstalled() }.getOrDefault(emptyList())
+        // (v8.6) "buka <app> <perintah lanjutan>" dicek SEBELUM nama-penuh:
+        // awalan nama terpanjang yang resolve + sisa diawali kata kerja aksi
+        // -> buka lokal dulu, sisanya lanjut routing normal. Tanpa kata kerja
+        // di sisa ("buka jam 7", "buka wa moko") perilaku lama dipertahankan.
+        // Ini menutup celah alias: "wa"/"yt"/"ig" hanya resolve bila SELURUH
+        // sisa adalah nama itu, sementara nama lengkap lolos lewat
+        // contains-match scan — jadi "buka wa kirim ..." jatuh ke planning
+        // loop (yang membuka WA dari sana, lalu muter), sementara
+        // "buka youtube cari ..." sudah ditangani lokal. Setelah ini kedua
+        // bentuk diperlakukan sama.
+        resolveLocalLaunchPrefix(name, apps)?.let { return it }
+        return resolveLocalApp(name, apps)
+    }
+
+    /** Penanda laptop menang atas jalur lokal — frasa + kata berdiri sendiri. */
+    private fun hasLaptopMarker(t: String): Boolean {
+        if (LAPTOP_MARKERS.any { it in t }) return true
+        return LAPTOP_WORD_REGEX.containsMatchIn(t)
+    }
+
+    /**
+     * Normalisasi nama aplikasi dari perintah: "aplikasi "/"app "/"apk " di
+     * depan dihapus (v8.3: "app "/"apk " ditambah), tanda baca akhir kalimat
+     * dihapus, kata pengisi di akhir dihapus berulang
+     * ("youtube dong ya" -> "youtube"). Hanya kata UTUH yang
+     * dihapus, jadi nama aplikasi yang kebetulan mengandung pengisi itu
+     * ("Daya", "Ayah") tidak rusak.
+     */
+    private fun normalizeOpenName(raw: String): String {
+        var name = raw.trim().replace(Regex("\\s+"), " ")
+            .removePrefix("aplikasi ").removePrefix("app ").removePrefix("apk ").trim()
+        name = name.trimEnd('.', ',', '!', '?').trim()
+        var changed: Boolean
+        do {
+            changed = false
+            for (filler in TRAILING_FILLERS) {
+                if (name.endsWith(" $filler")) {
+                    name = name.removeSuffix(" $filler").trim()
+                    changed = true
+                }
+            }
+        } while (changed)
+        return name
+    }
+
+    /**
+     * Resolusi nama -> package atas SATU daftar hasil scan (murni, tanpa
+     * I/O — pemanggil yang men-scan sekali, lihat [parseLocalLaunch]).
+     * Urutan (mengapa begini — baca sebelum mengubah):
+     *  1. Label persis dari scan: nama yang diketik sama dengan label
+     *     terinstal ("youtube" -> YouTube). Dua label persis = ambigu.
+     *  2. Nama/alias persis KnownApps YANG TERINSTAL ("wa" -> WhatsApp,
+     *     "yt" -> YouTube). Ini BUKAN tebakan: hanya nama/alias resmi yang
+     *     MOBIUS petakan, dan hanya bila paketnya ada di HP. Tanpa langkah
+     *     ini, "wa" akan kalah oleh fuzzy scan ("Waze" terurut sebelum
+     *     "WhatsApp") — regresi.
+     *  3. Jalur utama: [AppRegistry.resolvePackageFromScan] atas hasil scan
+     *     (prefix/contains/segmen package) — supaya aplikasi APAPUN yang
+     *     terinstal bisa dibuka by name, bukan hanya KnownApps. Bila lebih
+     *     dari satu kandidat fuzzy cocok dan tidak ada label persis,
+     *     "first match" itu tebakan -> Ambiguous.
+     *  4. Fallback KnownApps statis (langkah terakhir, seperti sebelumnya).
+     * Resolusi nama BUKAN izin membuka: ActionGate + AppRegistry tetap
+     * diperiksa di [runLocalLaunch] sebelum launch apa pun.
+     */
+    private fun resolveLocalApp(name: String, apps: List<InstalledApp>): LocalLaunchParse {
+        val normQuery = AppRegistry.normalizeAppName(name)
+        if (normQuery.isEmpty()) return LocalLaunchParse.NotLocal(name)
+        // 1. Label persis (ternormalisasi).
+        val exact = apps.filter { AppRegistry.normalizeAppName(it.label) == normQuery }
+        if (exact.size == 1) {
+            return LocalLaunchParse.Launch(exact[0].packageName, name, exact[0].label)
+        }
+        if (exact.size > 1) {
+            return LocalLaunchParse.Ambiguous(name, exact.take(5))
+        }
+        // 2. Nama/alias persis KnownApps yang terinstal.
+        KnownApps.resolvePackage(name)?.let { pkg ->
+            if (apps.any { it.packageName == pkg }) {
+                val label = apps.first { it.packageName == pkg }.label
+                return LocalLaunchParse.Launch(pkg, name, label)
+            }
+        }
+        // 3. Jalur utama: scan (prefix/contains/segmen package).
+        val resolved = AppRegistry(context).resolvePackageFromScan(name, apps)
+        if (resolved != null) {
+            val fuzzy = apps.filter { app ->
+                val label = AppRegistry.normalizeAppName(app.label)
+                label.startsWith(normQuery) || label.contains(normQuery) || normQuery.contains(label)
+            }.map { it.packageName }.distinct()
+            if (fuzzy.size > 1) {
+                return LocalLaunchParse.Ambiguous(name, apps.filter { it.packageName in fuzzy }.take(5))
+            }
+            val label = apps.firstOrNull { it.packageName == resolved }?.label
+                ?: KnownApps.displayName(resolved) ?: resolved
+            return LocalLaunchParse.Launch(resolved, name, label)
+        }
+        // 4. Fallback KnownApps statis.
+        KnownApps.resolvePackage(name)?.let { pkg ->
+            return LocalLaunchParse.Launch(pkg, name, KnownApps.displayName(pkg) ?: pkg)
+        }
+        return LocalLaunchParse.NotLocal(name)
+    }
+
+    /**
+     * (v8.6) Fallback umum untuk "buka <app> <perintah lanjutan>".
+     * Mencoba awalan kata terpanjang sebagai nama aplikasi (termasuk alias
+     * KnownApps seperti "wa"/"yt"/"ig" via [resolveLocalApp]); diterima hanya
+     * bila sisa perintah diawali kata kerja aksi (boleh didahului satu kata
+     * penyambung: "terus"/"lalu"/"kemudian"). Syarat kata kerja inilah yang
+     * membedakan perintah lanjutan dari kualifikasi nama ("buka jam 7" —
+     * sisa "7" bukan kata kerja, jadi tetap jalur lama; "buka wa moko" —
+     * sisa "moko" bukan kata kerja, tetap planning loop seperti sekarang).
+     * Awalan yang ambigu (dua label sama) dilewati — jangan tebak.
+     * Murni (tanpa I/O): memakai daftar [apps] hasil satu scan pemanggil.
+     */
+    private fun resolveLocalLaunchPrefix(name: String, apps: List<InstalledApp>): LocalLaunchParse.LaunchAndContinue? {
+        val words = name.split(" ").filter { it.isNotEmpty() }
+        if (words.size < 2) return null
+        for (i in words.size - 1 downTo 1) {
+            val candidate = words.take(i).joinToString(" ")
+            val rest = words.drop(i).joinToString(" ")
+            val restAfterJoiner = stripLeadingJoiner(rest)
+            val firstWord = restAfterJoiner.substringBefore(" ")
+            if (firstWord !in FOLLOWUP_VERBS) continue
+            val parsed = resolveLocalApp(candidate, apps)
+            if (parsed is LocalLaunchParse.Launch) {
+                return LocalLaunchParse.LaunchAndContinue(
+                    parsed.packageName, parsed.appName, parsed.displayLabel, restAfterJoiner,
+                )
+            }
+            // Ambiguous / NotLocal: awalan ini bukan satu aplikasi pasti —
+            // coba awalan yang lebih pendek.
+        }
+        return null
+    }
+
+    /** Hapus satu kata penyambung di awal sisa perintah ("terus kirim ..." -> "kirim ..."). */
+    private fun stripLeadingJoiner(rest: String): String {
+        val first = rest.substringBefore(" ")
+        if (first in CONTINUERS && rest.length > first.length) {
+            return rest.removePrefix("$first ").trim()
+        }
+        return rest
+    }
+
+    /**
+     * Jawaban disambiguasi — hardcoded Indonesia (pola yang sama dipakai
+     * layar lain untuk pesan sekali-pakai); bukan eksekusi salah satu kandidat.
+     */
+    private fun ambiguousLaunchMessage(parsed: LocalLaunchParse.Ambiguous): String {
+        val names = parsed.candidates.joinToString(", ") { it.label }
+        return "Ada beberapa aplikasi yang cocok dengan \"${parsed.appName}\": $names. " +
+            "Sebutkan yang mana — misal \"buka ${parsed.candidates.first().label}\"."
     }
 
     /**
@@ -413,8 +682,9 @@ class Orchestrator(
         text: String,
         packageName: String,
         hooks: TaskHooks,
+        displayLabel: String? = null,
     ): TaskOutcome {
-        val display = KnownApps.displayName(packageName) ?: packageName
+        val display = displayLabel ?: KnownApps.displayName(packageName) ?: packageName
         val gateDecisions = mutableListOf<GateDecisionRecord>()
         val steps = mutableListOf<StepResult>()
 
@@ -555,7 +825,23 @@ class Orchestrator(
             )
             val result = runAgent(agent, ctx, intent)
             persistPlanningTrail(taskId, text, agent)
-            return finish(taskId, agent.name, text, TaskOutcome(result.success, result.message), result.proposals)
+            // v9.2.4 (Fitur 1) — loop BERHASIL: tawarkan jejaknya jadi skill.
+            // Best-effort: penolakan / kegagalan simpan tidak mengubah hasil tugas.
+            val savedSkillId = if (result.success) {
+                maybeOfferSaveAsSkill(text, agent, hooks)
+            } else {
+                null
+            }
+            val outcome = TaskOutcome(result.success, result.message)
+            val finalOutcome = if (savedSkillId != null) {
+                outcome.copy(
+                    message = outcome.message +
+                        "\nSkill tersimpan: $savedSkillId — perintah yang sama lain kali langsung pakai skill ini.",
+                )
+            } else {
+                outcome
+            }
+            return finish(taskId, agent.name, text, finalOutcome, result.proposals)
         }
         val agent = agentFactory.create(intent.type, taskId, tools)
         val result = if (intent.type == AgentType.REPLY_WHATSAPP) {
@@ -666,8 +952,14 @@ class Orchestrator(
         persistTrail(taskId, skill, userText, outcome.steps, outcome.gateDecisions, "confirmed")
         if (!skill.summarize || !outcome.success) return outcome
         // LLM summarizes the structured result; any AI failure falls back to the raw outcome.
+        // v9.2.2 — multi-language: the language the user asked for in the command wins,
+        // falling back to the app language (EN/ID).
         return try {
-            val summary = aiRouter.generate(taskId, PromptBuilder.skillSummaryPrompt(skill, outcome))
+            val summaryLanguage = PromptBuilder.requestedLanguage(userText)
+                ?: runCatching { LanguageManager(context).language.first() }
+                    .getOrDefault(AppLanguage.EN)
+                    .let { if (it == AppLanguage.EN) "English" else "Bahasa Indonesia" }
+            val summary = aiRouter.generate(taskId, PromptBuilder.skillSummaryPrompt(skill, outcome, summaryLanguage))
             outcome.copy(message = summary.text.ifBlank { outcome.message })
         } catch (e: CancellationException) {
             throw e
@@ -684,11 +976,16 @@ class Orchestrator(
      */
     private suspend fun accessibilityUnavailableMessage(): String {
         val language = runCatching { LanguageManager(context).language.first() }
-            .getOrDefault(AppLanguage.ID)
+            .getOrDefault(AppLanguage.EN)
         val s = stringsFor(language)
         return when (permissions.accessibilityState()) {
             AccessibilityState.OFF -> s.capFix.a11yOffMsg.format(AppConfig.APP_NAME)
-            AccessibilityState.ENABLED_NOT_RUNNING -> s.capFix.a11yNotRunningMsg.format(AppConfig.APP_NAME)
+            // Workstream 4 — kasus paling umum (toggle ON, service mati):
+            // pesannya kini menyertakan panduan pemulihan (autostart/baterai)
+            // dan menegaskan layanan tidak bisa dinyalakan paksa dari aplikasi.
+            AccessibilityState.ENABLED_NOT_RUNNING ->
+                s.capFix.a11yNotRunningMsg.format(AppConfig.APP_NAME) +
+                    "\n\n" + s.capFix.a11yRecoveryMsg.format(AppConfig.APP_NAME)
             // Unreachable when the tool really is null; fall back to the honest mismatch text.
             AccessibilityState.LIVE -> s.capFix.a11yNotRunningMsg.format(AppConfig.APP_NAME)
         }
@@ -696,7 +993,15 @@ class Orchestrator(
 
     /** Builds the Layer 1 tool set from the live accessibility service (null when it is off). */
     private fun buildTool(): Tool? {
-        val service = MobiusAccessibilityService.instance ?: return null
+        val service = MobiusAccessibilityService.instance
+        if (service == null) {
+            // Workstream 4 — health check eksplisit sebelum eksekusi tool:
+            // service tidak LIVE -> null, dan pemanggil menjawab dengan pesan
+            // a11y yang jujur (bukan crash, bukan sukses palsu). State ikut
+            // di-refresh ke flow supaya UI dan Logcat melihat nilai yang sama.
+            Log.w(TAG, "buildTool: no live accessibility service (state=${permissions.accessibilityState()})")
+            return null
+        }
         val reader = ScreenReader(service)
         val executor = ActionExecutor(context, service, reader)
         return AccessibilityTools(reader, executor, service)
@@ -709,7 +1014,7 @@ class Orchestrator(
         val executor = if (service != null && reader != null) ActionExecutor(context, service, reader) else null
         // v7.4 — the task's UI language, so agents can use the ID/EN strings table
         // (SummarizePageAgent). A read failure keeps the default (ID).
-        val language = runCatching { LanguageManager(context).language.first() }.getOrDefault(AppLanguage.ID)
+        val language = runCatching { LanguageManager(context).language.first() }.getOrDefault(AppLanguage.EN)
         return object : AgentTools {
             override val ai: AIRouter = aiRouter
             override val reader: ScreenReader? = reader
@@ -733,6 +1038,17 @@ class Orchestrator(
         outcome: TaskOutcome,
         proposals: List<com.mobius.agent.MemoryProposal>,
     ): TaskOutcome {
+        // Workstream 4 — routing trace baris 2 untuk perintah buka: agent
+        // yang dipilih + apakah laptop bridge dipanggil. Package hasil
+        // resolusi + skill match sudah ada di baris 1 (logOpenCommand).
+        // Bridge = skill laptop_browser_open; jalur lokal ("LocalLaunch")
+        // tidak pernah memanggilnya.
+        if (RoutingTrace.isOpenCommand(userText)) {
+            RoutingTrace.logOpenDispatch(
+                taskId, agentName, null,
+                agentName == "Skill:${RoutingTrace.LAPTOP_BRIDGE_SKILL_ID}",
+            )
+        }
         try {
             val ttl = permissions.memoryTtlSeconds.first()
             val source = "task:$taskId/agent:$agentName"
@@ -811,6 +1127,63 @@ class Orchestrator(
         }
     }
 
+    /**
+     * v9.2.4 (Fitur 1) — tawarkan jejak loop yang BERHASIL jadi skill.
+     *
+     * Urutan: jejak -> Skill ([LoopTraceToSkill], null bila tidak ada yang
+     * bisa dikonversi) -> tanya Tuan -> simpan via [SkillRegistry]. Seluruh
+     * langkah best-effort: penolakan, dialog gagal, atau penyimpanan gagal
+     * mengembalikan null dan tugas yang sudah sukses tetap sukses — tidak
+     * ada yang disimpan tanpa persetujuan Tuan.
+     *
+     * Persetujuan memakai jalur approval yang sudah ada ([requestApproval],
+     * tier SENSITIVE, tanpa actionKey): dialog selalu muncul (tidak pernah
+     * diingat/di-grant otomatis) karena menyimpan skill adalah perubahan
+     * permanen. Skill tersimpan sebagai custom skill (filesDir/skills/)
+     * dan langsung aktif tanpa restart ([SkillRegistry.saveCustomSkill]).
+     *
+     * @return id skill yang tersimpan, atau null bila tidak ditawarkan /
+     *   ditolak / gagal disimpan.
+     */
+    private suspend fun maybeOfferSaveAsSkill(
+        userText: String,
+        agent: PlanningAgent,
+        hooks: TaskHooks,
+    ): String? {
+        val skill = try {
+            LoopTraceToSkill.traceToSkill(
+                agent.loopTrace,
+                userText,
+                skillRegistry.metadata().map { it.id }.toSet(),
+            )
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        val stepsSummary = skill.steps.joinToString(", ") { it.tool }
+        val approved = try {
+            requestApproval(
+                hooks,
+                ApprovalRequest(
+                    "Simpan cara ini jadi skill \"${skill.name}\"?\nLangkah: $stepsSummary",
+                    RiskTier.SENSITIVE,
+                    null,
+                    "local",
+                ),
+            ).approved
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            false
+        }
+        if (!approved) return null
+        val json = try {
+            SkillValidator.skillToJson(skill).toString()
+        } catch (e: Exception) {
+            return null
+        }
+        return runCatching { skillRegistry.saveCustomSkill(json).getOrNull() }.getOrNull()
+    }
+
     /** (B) Best-effort trail for an orchestration run (one row per job + the plan row). */
     private suspend fun persistOrchestrationTrail(
         taskId: String,
@@ -827,13 +1200,38 @@ class Orchestrator(
     }
 
     private companion object {
+        /** Tag Logcat Orchestrator (health check tool + routing). */
+        const val TAG = "MobiusOrchestrator"
         val ALLOWED_TYPES = setOf(MemoryType.FACT, MemoryType.PREFERENCE, MemoryType.TASK_RESULT)
         val PLAN_REF = Regex("\\\$([A-Za-z0-9_.]+)")
         /** (E) Worker pool size, spec E default. */
         const val MAX_WORKERS = 2
         /** (v8.1-hotfix-4) Kata yang memindahkan tugas ke laptop — selalu menang atas jalur lokal. */
         val LAPTOP_MARKERS = listOf("di laptop", "di komputer", "di pc", "on laptop", "on pc")
-        /** (v8.1-hotfix-4) "buka"/"bukaa…"/"bukakan"/"open" + nama. Grup 2 = nama aplikasi. */
-        val OPEN_VERB_REGEX = Regex("^(bukakan|buka+|open)\\s+(.+)$")
+        /** (Workstream 4) Kata laptop/komputer/pc berdiri sendiri juga menang ("buka youtube laptop"). */
+        val LAPTOP_WORD_REGEX = Regex("\\b(laptop|komputer|pc)\\b")
+        /** (v8.1-hotfix-4) "buka"/"bukaa…"/"bukakan"/"bukain"/"open" + nama. Grup 2 = nama aplikasi. */
+        val OPEN_VERB_REGEX = Regex("^(bukakan|bukain|buka+|open)\\s+(.+)$")
+        /** (Workstream 4) Kata pengisi di akhir perintah buka ("buka youtube dong"). */
+        val TRAILING_FILLERS = listOf("dong", "ya", "sekarang", "aja", "dulu", "deh", "sih", "nih")
+        /** (v8.3) Kata pengisi di awal perintah buka ("coba buka youtube"). */
+        val LEADING_FILLERS = listOf("coba", "tolong", "bantu")
+        /** (v8.6) Kata kerja aksi yang mengawali perintah lanjutan setelah "buka <app>". */
+        val FOLLOWUP_VERBS = setOf(
+            "kirim", "kirimkan", "kirimin", "balas", "balaskan", "bales",
+            "pesan", "pesankan", "pesen", "cari", "carikan",
+            "putar", "putarkan", "mainkan", "main",
+            "buka", "bukakan", "bukain", "cek", "lihat", "liat",
+            "ketik", "ketikkan", "tulis", "tuliskan",
+            "telepon", "telpon", "hubungi",
+            "unduh", "download", "scroll", "klik", "ketuk", "tekan",
+            "isi", "isikan", "beli", "belikan", "order",
+            "buat", "buatkan", "simpan", "bagikan", "share", "setel",
+            "send", "reply", "open", "play", "search", "call", "type",
+            "check", "buy", "write", "tap", "click", "fill", "press",
+            "message", "save",
+        )
+        /** (v8.6) Kata penyambung yang boleh mendahului kata kerja lanjutan ("terus kirim ..."). */
+        val CONTINUERS = setOf("terus", "trus", "lalu", "kemudian")
     }
 }

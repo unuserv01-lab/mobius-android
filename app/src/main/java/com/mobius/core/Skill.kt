@@ -117,6 +117,14 @@ data class SkillMeta(
     val enabled: Boolean = true,
     /** How many times the skill has run (DB-backed when wired, default 0). */
     val useCount: Int = 0,
+    /**
+     * (v9.0) True when this skill came from filesDir/skills/ (added by the
+     * user) instead of the APK assets. Custom skills can be deleted from the
+     * Skills screen; built-in ones cannot. [filePath] is the file on disk
+     * for custom skills (empty for built-in ones).
+     */
+    val custom: Boolean = false,
+    val filePath: String = "",
 )
 
 data class Skill(

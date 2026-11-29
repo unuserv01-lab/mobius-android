@@ -3,6 +3,7 @@ package com.mobius.core
 import android.content.Context
 import android.util.Log
 import org.json.JSONObject
+import java.io.File
 
 /**
  * Persistence for skill metadata, when the registry is wired to the Room
@@ -114,8 +115,11 @@ class SkillRegistry(context: Context, private val metaStore: SkillMetaStore? = n
     }
 
     /** Level 3 — one bundled resource of a folder-layout skill, on demand (null when absent). */
-    fun loadResource(skillId: String, relativePath: String): String? =
-        SkillMdParser.loadSkillResource(appContext, skillId, relativePath)
+    fun loadResource(skillId: String, relativePath: String): String? {
+        // (v9.0) Custom skills are flat files with no resource folder.
+        if (metas.find { it.id == skillId }?.custom == true) return null
+        return SkillMdParser.loadSkillResource(appContext, skillId, relativePath)
+    }
 
     data class Match(val skill: Skill, val score: Int)
 
@@ -214,6 +218,75 @@ class SkillRegistry(context: Context, private val metaStore: SkillMetaStore? = n
         }
     }
 
+    /**
+     * (v9.0) User-added skills live here (created by the Skills screen's
+     * builder after the user's approval). Files are flat `<id>.json` /
+     * `<id>.md`, same dual format as the APK assets.
+     */
+    fun customDir(): File = File(appContext.filesDir, "skills")
+
+    /**
+     * (v9.0) Re-reads every skill from disk — assets + custom dir — and
+     * re-applies the stored enabled/useCount from the DB. Call after a
+     * custom skill is saved or deleted so it takes effect WITHOUT an app
+     * restart or a rebuild. Safe to call repeatedly.
+     */
+    suspend fun reload() {
+        metas.clear()
+        fullSkills.clear()
+        bodies.clear()
+        jsonFallbacks.clear()
+        loadAll()
+        refreshFromDb()
+    }
+
+    /**
+     * (v9.0) Saves a builder-drafted skill after the user's approval:
+     * validates the JSON ([SkillValidator]), writes `<id>.json` +
+     * `<id>.md` to the custom dir, then [reload]s. A custom skill with the
+     * same id as a built-in one SHADOWS the built-in (the user's version
+     * wins); the built-in file stays untouched in the APK. Returns the
+     * skill id, or a failure with every validation problem listed.
+     */
+    suspend fun saveCustomSkill(jsonText: String): Result<String> {
+        val validation = SkillValidator.validateJsonText(jsonText)
+        if (!validation.valid) {
+            return Result.failure(IllegalArgumentException(validation.errors.joinToString("; ")))
+        }
+        val skill = validation.skill!!
+        val dir = customDir().apply { if (!exists()) mkdirs() }
+        return try {
+            File(dir, "${skill.id}.json").writeText(SkillValidator.skillToJson(skill).toString(2))
+            File(dir, "${skill.id}.md").writeText(SkillValidator.buildSkillMd(skill))
+            reload()
+            syncMetadataToDb()
+            Result.success(skill.id)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not save custom skill '${skill.id}'", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * (v9.0) Deletes a CUSTOM skill (both files) and reloads. Built-in
+     * skills cannot be deleted — returns false for them. The files are
+     * gone for good (no trash); the skill list in the Skills screen asks
+     * for confirmation before calling this.
+     */
+    suspend fun deleteCustomSkill(id: String): Boolean {
+        val meta = metas.find { it.id == id } ?: return false
+        if (!meta.custom) return false
+        var deleted = false
+        val dir = customDir()
+        if (File(dir, "$id.json").delete()) deleted = true
+        if (File(dir, "$id.md").delete()) deleted = true
+        if (deleted) reload()
+        return deleted
+    }
+
+    /** Ids of user-added (custom) skills — for the Skills screen's badges + delete buttons. */
+    fun customSkillIds(): Set<String> = metas.filter { it.custom }.map { it.id }.toSet()
+
     // ----- loading -----
 
     /** One load candidate for a skill id (file wins by [priority]; see [loadAll]). */
@@ -224,7 +297,9 @@ class SkillRegistry(context: Context, private val metaStore: SkillMetaStore? = n
         fullSkills[meta.id]?.let { return it }
         if (meta.source != SkillSource.MARKDOWN) return null // JSON skills are pre-loaded
         val text = try {
-            appContext.assets.open(meta.assetPath).bufferedReader().readText()
+            // (v9.0) Custom .md skills live in filesDir, not in assets.
+            if (meta.custom) File(meta.filePath).readText()
+            else appContext.assets.open(meta.assetPath).bufferedReader().readText()
         } catch (e: Exception) {
             Log.w(TAG, "Could not read skill file: ${meta.assetPath}", e)
             return jsonFallbacks[meta.id]?.also { fullSkills[meta.id] = it }
@@ -244,7 +319,53 @@ class SkillRegistry(context: Context, private val metaStore: SkillMetaStore? = n
         return skill
     }
 
+    /**
+     * (v9.0) Loads built-in skills from the APK assets, then user-added
+     * skills from filesDir/skills/. Custom files shadow built-ins with the
+     * same id (see [loadCustomDir]).
+     */
     private fun loadAll() {
+        loadAssets()
+        loadCustomDir()
+    }
+
+    /**
+     * (v9.0) Second source: filesDir/skills/. A custom file with the same
+     * id as a built-in skill SHADOWS it (the user's version wins, keeping
+     * the stored enabled toggle / useCount); the built-in JSON stays as
+     * the runnable fallback when a custom .md turns out unparseable.
+     * Within the custom dir, .md shadows .json of the same id — same
+     * precedence as the assets (folder SKILL.md > flat .md > .json).
+     * The merge itself is the pure function [mergeCustomInto] (JVM
+     * unit-tested); this wrapper only does the I/O + logging.
+     */
+    private fun loadCustomDir() {
+        val loaded = SkillFileLoader.loadFromDir(customDir())
+        for (entry in loaded) {
+            if (entry.meta == null) {
+                Log.w(TAG, "Skipping custom skill ${entry.file.name}: ${entry.error}")
+            }
+        }
+        val builtinIds = metas.map { it.id }.toSet()
+        val (mergedMetas, mergedFull, newFallbacks) = mergeCustomInto(metas, fullSkills, loaded)
+        for (m in mergedMetas) {
+            if (m.custom && m.id in builtinIds) Log.i(TAG, "Custom skill '${m.id}' shadows built-in")
+        }
+        metas.clear()
+        metas.addAll(mergedMetas)
+        fullSkills.clear()
+        fullSkills.putAll(mergedFull)
+        jsonFallbacks.putAll(newFallbacks)
+        if (loaded.isNotEmpty()) {
+            Log.i(
+                TAG,
+                "Custom skills: ${loaded.count { it.meta != null }} loaded, " +
+                    "${loaded.count { it.meta == null }} skipped from ${customDir().absolutePath}",
+            )
+        }
+    }
+
+    private fun loadAssets() {
         val entries = try {
             appContext.assets.list("skills")?.toList() ?: emptyList()
         } catch (e: Exception) {
@@ -332,4 +453,46 @@ class SkillRegistry(context: Context, private val metaStore: SkillMetaStore? = n
         const val PRIORITY_MD_FLAT = 2
         const val PRIORITY_MD_FOLDER = 3
     }
+}
+
+/**
+ * v9.0 — pure merge of user-added skills over the built-in ones (no
+ * Android, no I/O: JVM unit-tested in SkillRegistryCustomTest).
+ *
+ * Rules (same as the old inline loadCustomDir):
+ * - A custom file with the same id as a built-in skill SHADOWS it: the
+ *   user's meta wins, but the stored enabled toggle / useCount survive.
+ *   The built-in full skill moves to [fallbacks] (runnable fallback when
+ *   a custom .md turns out unparseable at full-load time).
+ * - A custom .md shadows a custom .json of the same id (entries arrive
+ *   in filename order, .json before .md): the .md meta wins and the
+ *   full skill is REMOVED (lazy-loaded from the .md on demand).
+ * - Entries with no parsed meta (bad file) are skipped, never crash.
+ * - A brand-new custom id is appended.
+ *
+ * @return (merged metas, merged full skills, new fallbacks).
+ */
+internal fun mergeCustomInto(
+    builtinMetas: List<SkillMeta>,
+    builtinFullSkills: Map<String, Skill>,
+    loaded: List<SkillFileLoader.LoadedCustomSkill>,
+): Triple<List<SkillMeta>, Map<String, Skill>, Map<String, Skill>> {
+    val metas = builtinMetas.toMutableList()
+    val fullSkills = builtinFullSkills.toMutableMap()
+    val fallbacks = mutableMapOf<String, Skill>()
+    for (entry in loaded) {
+        val meta = entry.meta ?: continue
+        val existingIdx = metas.indexOfFirst { it.id == meta.id }
+        if (existingIdx >= 0) {
+            val old = metas[existingIdx]
+            fullSkills[old.id]?.let { fallbacks[old.id] = it }
+            metas[existingIdx] = meta.copy(enabled = old.enabled, useCount = old.useCount)
+            if (entry.skill != null) fullSkills[meta.id] = entry.skill
+            else fullSkills.remove(meta.id) // .md: lazy-load on demand
+        } else {
+            metas += meta
+            entry.skill?.let { fullSkills[it.id] = it }
+        }
+    }
+    return Triple(metas, fullSkills, fallbacks)
 }

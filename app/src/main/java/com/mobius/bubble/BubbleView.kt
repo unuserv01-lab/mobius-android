@@ -64,6 +64,9 @@ fun BubbleView(
     autoScrolling: Boolean = false,
     onStopAutoScroll: () -> Unit = {},
     unreadCount: Int = 0,
+    // v9.0 (E): while a task runs the logo is a spinning stop button;
+    // tapping it cancels the task. No-op by default (tests / previews).
+    onStopTask: () -> Unit = {},
 ) {
     val strings = LocalStrings.current
     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(4.dp)) {
@@ -92,7 +95,13 @@ fun BubbleView(
                 .size(56.dp)
                 .shadow(12.dp, CircleShape, spotColor = MobiusGlow)
                 .clip(CircleShape)
-                .background(MobiusGradientBrush),
+                .background(MobiusGradientBrush)
+                // v9.0 (E): while a task runs the logo IS the stop button —
+                // tapping it cancels the task instead of opening the panel.
+                // Touches landing here never reach the drag handler, so
+                // while a task runs the bubble is dragged from the status
+                // chip instead. When idle the logo behaves as before.
+                .then(if (working) Modifier.clickable(onClick = onStopTask) else Modifier),
             contentAlignment = Alignment.Center,
         ) {
             Image(
@@ -103,6 +112,23 @@ fun BubbleView(
                     .clip(CircleShape),
             )
             if (working) {
+                // Stop glyph: a white square over a dimmed logo, with the
+                // progress ring spinning around it — the logo reads as a
+                // spinning stop button, and the ring is the "working" sign.
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.45f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Color.White),
+                    )
+                }
                 CircularProgressIndicator(
                     color = Color.White,
                     strokeWidth = 3.dp,

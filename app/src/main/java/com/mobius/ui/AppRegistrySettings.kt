@@ -58,8 +58,9 @@ import kotlinx.coroutines.launch
  * GoogleAccountSection (no MobiusStrings edit).
  *
  * LIMIT (honest): on Android 11+ the scan only lists the apps the system lets
- * this app see (see AppRegistry KDoc) — the list may be missing third-party
- * apps until a manifest <queries> intent entry is added by the coordinator.
+ * this app see (see AppRegistry KDoc) — the manifest already declares a
+ * <queries> intent entry for ACTION_MAIN/CATEGORY_LAUNCHER; apps without a
+ * launcher activity can still be missing.
  */
 @Composable
 fun AppRegistryScreen(app: MobiusApp, onBack: () -> Unit) {

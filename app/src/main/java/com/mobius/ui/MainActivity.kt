@@ -25,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.ui.Alignment
 import androidx.compose.runtime.Composable
@@ -40,20 +41,34 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import com.mobius.MobiusApp
+import com.mobius.core.ProcessExitInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 /**
  * v7 — MOBIUS palette (from Tuan's logo: glowing purple-blue loop on dark).
- * Background #04000F, surface #17122E, surface variant #221A3E,
- * primary #7C4DFF, secondary #4D7CFE, accent/glow #B388FF,
- * text #F2EDFF / muted #B9B3D6.
+ *
+ * v8.9 — hitam pekat, tanpa tint ungu (perintah Tuan 27 Nov 2026): background
+ * #050505, kartu #141416, surface container abu-abu gelap netral. Aksen
+ * (primary/secondary/tertiary + gradient logo) TIDAK berubah — itu identitas
+ * logo, bukan background.
+ * v9.2 — tema kertas blog Rivalisme (29 Nov 2026): background jadi hitam doff
+ * pekat #0B0B0D (paper gelap blog), kartu tetap #141416 (paper-soft gelap blog).
  * Semantic (dark-tuned): success #66BB6A, error #EF5350, warning #FFCA28.
  */
 private val MobiusColors: ColorScheme = darkColorScheme(
@@ -69,28 +84,127 @@ private val MobiusColors: ColorScheme = darkColorScheme(
     onTertiary = Color(0xFF1B1030),
     tertiaryContainer = Color(0xFF2E1F5C),
     onTertiaryContainer = Color(0xFFE9DDFF),
-    background = Color(0xFF04000F),
-    onBackground = Color(0xFFF2EDFF),
-    surface = Color(0xFF17122E),
-    onSurface = Color(0xFFF2EDFF),
-    surfaceVariant = Color(0xFF221A3E),
-    onSurfaceVariant = Color(0xFFB9B3D6),
-    surfaceContainerLowest = Color(0xFF04000F),
-    surfaceContainerLow = Color(0xFF100A24),
-    surfaceContainer = Color(0xFF17122E),
-    surfaceContainerHigh = Color(0xFF221A3E),
-    surfaceContainerHighest = Color(0xFF2C2350),
+    background = Color(0xFF0B0B0D),
+    onBackground = Color(0xFFF5F5F5),
+    surface = Color(0xFF141416),
+    onSurface = Color(0xFFF5F5F5),
+    surfaceVariant = Color(0xFF1C1C1F),
+    onSurfaceVariant = Color(0xFFB0B0B8),
+    surfaceContainerLowest = Color(0xFF0B0B0D),
+    surfaceContainerLow = Color(0xFF0B0B0D),
+    surfaceContainer = Color(0xFF141416),
+    surfaceContainerHigh = Color(0xFF1C1C1F),
+    surfaceContainerHighest = Color(0xFF26262A),
     error = Color(0xFFEF5350),
     onError = Color(0xFFFFFFFF),
     errorContainer = Color(0xFF5A1F1D),
     onErrorContainer = Color(0xFFFFDAD6),
-    outline = Color(0xFF4A3F73),
-    outlineVariant = Color(0xFF322A55),
+    outline = Color(0xFF3A3A40),
+    outlineVariant = Color(0xFF26262A),
 )
 
-/** Semantic colors outside Material's ColorScheme (dark-tuned, meanings kept). */
-val MobiusSuccess: Color = Color(0xFF66BB6A)
-val MobiusWarning: Color = Color(0xFFFFCA28)
+/**
+ * v9.0 — light / dark theme.
+ *
+ * The switch lives in the DRAWER (below the floating bubble row, above
+ * History — Tuan's correction, 27 Nov 18:57), NOT in Settings. Persisted
+ * in DataStore with the same pattern as [com.mobius.ui.LanguageManager]
+ * ("app_theme", "theme" = "dark"/"light"). Default is DARK (the v8.9
+ * look Tuan approved); the LANGUAGE default changed to English in v9.0,
+ * the THEME default did not.
+ *
+ * The light scheme mirrors the dark one slot for slot: same accent
+ * (primary/secondary/tertiary — the logo identity, never changed), paper
+ * background, white surfaces, light-grey cards, dark text. Every screen
+ * reads colors from MaterialTheme.colorScheme, so switching themes is a
+ * recomposition, not a restart.
+ *
+ * v9.2 — tema kertas blog Rivalisme (29 Nov 2026): the light scheme is now
+ * the blog's cream paper — background #F2EDE3, surfaces #FBF8F0, warm
+ * cream containers, dark ink text — plus a subtle paper-grain texture
+ * drawn over the whole UI by [MobiusTheme] (see PaperTexture.kt). The
+ * dark scheme is the blog's deep matte black #0B0B0D.
+ */
+enum class AppTheme { DARK, LIGHT }
+
+private val Context.appThemeDataStore: DataStore<Preferences> by preferencesDataStore(name = "app_theme")
+
+class ThemeManager(context: Context) {
+    private val store = context.applicationContext.appThemeDataStore
+
+    val theme: Flow<AppTheme> = store.data.map { prefs ->
+        when (prefs[stringPreferencesKey("theme")]) {
+            "light" -> AppTheme.LIGHT
+            else -> AppTheme.DARK
+        }
+    }
+
+    suspend fun setTheme(theme: AppTheme) {
+        store.edit { it[stringPreferencesKey("theme")] = if (theme == AppTheme.LIGHT) "light" else "dark" }
+    }
+}
+
+/**
+ * v9.0 — light mirror of [MobiusColors]: paper background #FAF9F6,
+ * white surfaces, light-grey cards, dark text. Accent (primary /
+ * secondary / tertiary + logo gradient) is IDENTICAL to the dark scheme
+ * — the logo does not change with the theme.
+ *
+ * v9.2 — tema kertas blog Rivalisme (29 Nov 2026): cream paper #F2EDE3
+ * (blog --paper), surfaces #FBF8F0 (blog --paper-soft), warm cream
+ * containers, dark ink text #1C1B18. Accent colors are UNCHANGED.
+ */
+private val MobiusColorsLight: ColorScheme = lightColorScheme(
+    primary = Color(0xFF7C4DFF),
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFFE6DEFF),
+    onPrimaryContainer = Color(0xFF3D2A7A),
+    secondary = Color(0xFF4D7CFE),
+    onSecondary = Color(0xFFFFFFFF),
+    secondaryContainer = Color(0xFFDCE6FF),
+    onSecondaryContainer = Color(0xFF1E2F6E),
+    tertiary = Color(0xFF7C4DFF),
+    onTertiary = Color(0xFFFFFFFF),
+    tertiaryContainer = Color(0xFFE9DDFF),
+    onTertiaryContainer = Color(0xFF2E1F5C),
+    background = Color(0xFFF2EDE3),
+    onBackground = Color(0xFF1C1B18),
+    surface = Color(0xFFFBF8F0),
+    onSurface = Color(0xFF1C1B18),
+    surfaceVariant = Color(0xFFEDE7D8),
+    onSurfaceVariant = Color(0xFF6B655A),
+    surfaceContainerLowest = Color(0xFFFBF8F0),
+    surfaceContainerLow = Color(0xFFF5F1E8),
+    surfaceContainer = Color(0xFFEDE7D8),
+    surfaceContainerHigh = Color(0xFFE3DCCB),
+    surfaceContainerHighest = Color(0xFFD8D0BE),
+    error = Color(0xFFB3261E),
+    onError = Color(0xFFFFFFFF),
+    errorContainer = Color(0xFFF9DEDC),
+    onErrorContainer = Color(0xFF410E0B),
+    outline = Color(0xFFCFC8B8),
+    outlineVariant = Color(0xFFE2DCCB),
+)
+
+/** v8.9 — warna latar + kartu (dipakai Home, drawer, input bar): hitam pekat. */
+val MobiusBackground: Color
+    @Composable get() = MaterialTheme.colorScheme.background
+val MobiusCard: Color
+    @Composable get() = MaterialTheme.colorScheme.surface
+
+/**
+ * Semantic colors outside Material's ColorScheme. Theme-aware (v9.0):
+ * the dark values (#66BB6A / #FFCA28) are unreadable on a cream-paper
+ * background, so the light theme uses darker variants with the same
+ * meaning. Decided by the current background's luminance, so any
+ * future scheme gets the right variant for free. (v9.2: the cream
+ * paper #F2EDE3 has luminance ~0.85, still > 0.5, so the light
+ * variants are still chosen — this logic did not change.)
+ */
+val MobiusSuccess: Color
+    @Composable get() = if (MaterialTheme.colorScheme.background.luminance() > 0.5f) Color(0xFF2E7D32) else Color(0xFF66BB6A)
+val MobiusWarning: Color
+    @Composable get() = if (MaterialTheme.colorScheme.background.luminance() > 0.5f) Color(0xFFB26A00) else Color(0xFFFFCA28)
 
 /**
  * Logo gradient: deep blue → blue → purple. Used for the app title, the
@@ -103,11 +217,38 @@ val MobiusGradientBrush: Brush = Brush.linearGradient(
 /** Logo glow color (also the unread-badge background). */
 val MobiusGlow: Color = Color(0xFFB388FF)
 
-/** Shared by the app screens and the overlay windows. */
+/**
+ * Shared by the app screens and the overlay windows. (v9.0: [darkTheme] picks the scheme.)
+ *
+ * v9.2 — the content is wrapped in [PaperGrainBox]: a barely-visible paper
+ * grain drawn over the whole UI (light cream paper / dark matte black),
+ * so the app and the floating bubble panel share the blog's paper feel.
+ * The grain is a draw-phase overlay only — it never intercepts touches
+ * or changes layout.
+ */
 @Composable
-fun MobiusTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = MobiusColors, content = content)
+fun MobiusTheme(darkTheme: Boolean = true, content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = if (darkTheme) MobiusColors else MobiusColorsLight) {
+        // v8.7 — root fix for the 27 Nov 2026 black-text bug (bubble replies
+        // rendered BLACK on the dark bubble): MaterialTheme 1.3.1 does NOT
+        // provide LocalContentColor (verified from the AAR bytecode), so a
+        // bare Text() fell back to Compose's default BLACK. Provide onSurface
+        // here (exactly what a Scaffold does) so no text in ANY MobiusTheme
+        // tree — Activity or bubble overlay — can fall back to black again.
+        // Components that set their own content color override this locally.
+        // (The v8.1-hotfix provider in MainTabs only covered the Activity
+        // tree; the bubble overlay never got it.)
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+            PaperGrainBox(content = content)
+        }
+    }
 }
+
+/**
+ * v9.0 — test hook (JVM unit test): the scheme for a theme choice, so
+ * ThemeTest can assert light/dark contrast without a device.
+ */
+internal fun themeScheme(dark: Boolean): ColorScheme = if (dark) MobiusColors else MobiusColorsLight
 
 /**
  * v7 — primary action button: logo gradient background, white label.
@@ -244,6 +385,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // v8.3 item 3 — baca alasan kematian proses terakhir (diagnosis mati
+        // total): sekali saat startup, hasil disimpan di memori untuk LogScreen.
+        ProcessExitInfo.readLastExit(this)
         // v7.9-auth: Google Sign-In needs a Context once per process.
         GoogleAuth.init(this)
         // v7.9-auth: the browser returns from Google Sign-In via the
@@ -252,7 +396,7 @@ class MainActivity : ComponentActivity() {
         if (intent?.getBooleanExtra(EXTRA_OPEN_FILE_PICKER, false) == true) {
             pickFileRequests.value++
         }
-        setContent { MobiusTheme { MobiusRoot(pickFileRequests) } }
+        setContent { MobiusRoot(pickFileRequests) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -290,23 +434,38 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MobiusRoot(pickFileRequests: StateFlow<Int>) {
     val app = LocalContext.current.applicationContext as MobiusApp
+    // v8.7 — TOS FIRST: the front-page Terms of Use must be agreed before
+    // ANY permission is requested. The permission onboarding (and therefore
+    // every permission grant) is unreachable until tosAccepted is true.
+    val tosAccepted by app.permissions.tosAccepted.collectAsState(initial = null)
     val onboardingDone by app.permissions.onboardingDone.collectAsState(initial = null)
-    // v7 — language: DataStore setting, default Bahasa Indonesia; both roots
-    // (this Activity and the bubble Service) read the same store, so a change
-    // recomposes everywhere immediately — no restart, no reinstall.
+    val scope = rememberCoroutineScope()
+    // v7 — language: DataStore setting, default English (v9.0 — was
+    // Indonesian before v9.0); both roots (this Activity and the bubble
+    // Service) read the same store, so a change recomposes everywhere
+    // immediately — no restart, no reinstall.
     val languageManager = remember { LanguageManager(app.applicationContext) }
-    val lang by languageManager.language.collectAsState(initial = AppLanguage.ID)
+    val lang by languageManager.language.collectAsState(initial = AppLanguage.EN)
+    // v9.0 — theme: DataStore setting, default DARK. The switch lives in
+    // the drawer (below the floating bubble row), not in Settings.
+    val themeManager = remember { ThemeManager(app.applicationContext) }
+    val theme by themeManager.theme.collectAsState(initial = AppTheme.DARK)
     val strings = stringsFor(lang)
     // v8.1 — core (RemoteGateway) reads the same language as the UI.
     SideEffect { currentStrings = strings }
+    MobiusTheme(darkTheme = theme == AppTheme.DARK) {
     CompositionLocalProvider(LocalStrings provides strings) {
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-            when (onboardingDone) {
-                null -> Unit // still reading preferences
-                false -> OnboardingScreen(app) { }
-                true -> MainTabs(app, pickFileRequests)
+            when {
+                tosAccepted == null || onboardingDone == null -> Unit // still reading preferences
+                tosAccepted == false -> TosScreen {
+                    scope.launch { app.permissions.setTosAccepted(true) }
+                }
+                onboardingDone == false -> OnboardingScreen(app) { }
+                else -> MainTabs(app, pickFileRequests)
             }
         }
+    }
     }
 }
 
@@ -358,6 +517,8 @@ private fun MainTabs(app: MobiusApp, pickFileRequests: StateFlow<Int>) {
                 MobiusDestination.CHAT_HISTORY -> ChatHistoryScreen(app, onBack = { destination = MobiusDestination.HOME })
                 MobiusDestination.LOG -> LogScreen(app, onBack = { destination = MobiusDestination.HOME })
                 MobiusDestination.SETTINGS -> SettingsScreen(app, onRerunSetup = { }, onBack = { destination = MobiusDestination.HOME })
+                // v9.0 — Skills page (drawer entry between Settings and the bubble toggle).
+                MobiusDestination.SKILLS -> SkillsScreen(app, onBack = { destination = MobiusDestination.HOME })
             }
         }
     }

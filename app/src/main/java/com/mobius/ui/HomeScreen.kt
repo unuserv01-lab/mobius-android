@@ -1,11 +1,14 @@
 package com.mobius.ui
 
 import android.net.Uri
+import android.os.SystemClock
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,19 +24,21 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -45,17 +50,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -72,11 +84,13 @@ import com.mobius.bubble.VoiceInput
 import com.mobius.core.AppConfig
 import com.mobius.core.ApprovalDecision
 import com.mobius.core.ApprovalRequest
+import com.mobius.core.ChatExport
 import com.mobius.core.RiskTier
 import com.mobius.core.FeatureFlag
 import com.mobius.core.FilePickerHelper
 import com.mobius.core.SensitiveFinding
 import com.mobius.core.TaskHooks
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.delay
@@ -109,6 +123,8 @@ private const val MIC_PATH_DATA_1 =
     "M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z"
 private const val MIC_PATH_DATA_2 =
     "M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z"
+// v8.9 — panah ke atas (tombol Kirim di bar input terpadu): canonical Material.
+private const val ARROW_UP_PATH_DATA = "M4 12l1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z"
 
 /** Copied from MainActivity.kt — that file's mobiusIcon is private to its file. */
 private fun mobiusIcon(name: String, vararg pathData: String): ImageVector =
@@ -130,6 +146,10 @@ private fun mobiusIcon(name: String, vararg pathData: String): ImageVector =
 private val HomeMenuIcon: ImageVector by lazy { mobiusIcon("Menu", MENU_PATH_DATA) }
 private val HomeChevronDownIcon: ImageVector by lazy { mobiusIcon("ChevronDown", CHEVRON_DOWN_PATH_DATA) }
 private val HomeEditIcon: ImageVector by lazy { mobiusIcon("Edit", EDIT_PATH_DATA) }
+// v9.0 — canonical Material more_vert (three vertical dots) for the chat ⋮ menu.
+private const val MORE_VERT_PATH_DATA =
+    "M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"
+private val HomeMoreIcon: ImageVector by lazy { mobiusIcon("MoreVert", MORE_VERT_PATH_DATA) }
 private val HomeAddIcon: ImageVector by lazy { mobiusIcon("Add", ADD_PATH_DATA) }
 private val HomeChatIcon: ImageVector by lazy { mobiusIcon("Chat", CHAT_PATH_DATA) }
 private val HomeTagIcon: ImageVector by lazy { mobiusIcon("Tag", TAG_PATH_DATA) }
@@ -137,6 +157,7 @@ private val HomeDocIcon: ImageVector by lazy { mobiusIcon("Doc", DOC_PATH_DATA) 
 private val HomeSearchIcon: ImageVector by lazy { mobiusIcon("Search", SEARCH_PATH_DATA) }
 private val HomeSparkleIcon: ImageVector by lazy { mobiusIcon("Sparkle", SPARKLE_PATH_DATA) }
 private val HomeMicIcon: ImageVector by lazy { mobiusIcon("Mic", MIC_PATH_DATA_1, MIC_PATH_DATA_2) }
+private val HomeArrowUpIcon: ImageVector by lazy { mobiusIcon("ArrowUp", ARROW_UP_PATH_DATA) }
 
 /**
  * v8.1 — Home greeting pool (no name): one random sentence each time the
@@ -211,6 +232,10 @@ fun HomeScreen(
     // v7.6 — voice input on Home (same SpeechRecognizer as the bubble).
     var listening by remember { mutableStateOf(false) }
     var voiceHint by remember { mutableStateOf<String?>(null) }
+    // v9.2 — press-and-hold mic: the result callback must survive the
+    // pointerInput block's creation (it never restarts), so the strings it
+    // uses are read through updated state.
+    val currentStrings = rememberUpdatedState(strings)
     var pendingConfirm by remember { mutableStateOf<Triple<String, String, CompletableDeferred<Boolean>>?>(null) }
     // v5: plan card ("Langkah yang akan dijalankan") + irreversible-step approval.
     var pendingPlan by remember { mutableStateOf<Triple<String, List<String>, CompletableDeferred<Boolean>>?>(null) }
@@ -221,6 +246,29 @@ fun HomeScreen(
     // v6 (N-UI + O-ALERT): staged file + sensitive-data confirmation + error.
     var attachedFile by remember { mutableStateOf<AttachedFileData?>(null) }
     var pendingAttachConfirm by remember { mutableStateOf<Pair<AttachedFileData, List<SensitiveFinding>>?>(null) }
+    // v9.0 — chat ⋮ menu + selection mode ("Pilih semua"). Selection is
+    // local UI state only: the set of message ids currently selected.
+    var showChatMenu by remember { mutableStateOf(false) }
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showExportDialog by remember { mutableStateOf(false) }
+    val activeSessionId by app.memoryStore.observeActiveSessionId().collectAsState(initial = null)
+    val clipboardManager = LocalClipboardManager.current
+    fun copyMessages(ids: Set<Long>?) {
+        val picked = if (ids == null) chatMessages else chatMessages.filter { it.id in ids }
+        if (picked.isEmpty()) return
+        val text = picked.joinToString("\n\n") { m ->
+            "[${if (m.role == "user") "User" else "MOBIUS"}] ${m.text}"
+        }
+        clipboardManager.setText(AnnotatedString(text))
+        Toast.makeText(context, strings.v9.chatMenu.chatCopiedAll, Toast.LENGTH_SHORT).show()
+    }
+    // v8.5 — defense-in-depth (BadTokenException): dialog butuh window token
+    // Activity yang RESUMED; keempat dialog di bawah hanya tampil bila ini true.
+    // LocalLifecycleOwner + Lifecycle sudah diimpor file ini (dipakai observer
+    // ON_RESUME di bawah); tidak butuh dependensi lifecycle-runtime-compose.
+    val activityResumed = LocalLifecycleOwner.current.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
     var attachError by remember { mutableStateOf<String?>(null) }
     val pickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -260,7 +308,12 @@ fun HomeScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) refreshAuth()
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshAuth()
+                // v8.2 — re-check accessibility service connection on foreground
+                // (the service can be killed by MIUI while the toggle stays ON).
+                app.permissions.refreshAccessibilityState()
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -448,7 +501,7 @@ fun HomeScreen(
                 }
             }
             IconButton(onClick = {
-                scope.launch { app.memoryStore.clearChat() }
+                scope.launch { app.memoryStore.newChatSession() }
                 status = null
                 result = null
                 resultOk = null
@@ -458,6 +511,52 @@ fun HomeScreen(
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurface,
                 )
+            }
+            // v9.0 — chat ⋮ menu: Salin semua / Pilih semua / Hapus
+            // percakapan / Ekspor. NOT a long-press bubble menu (that one
+            // was rejected by Tuan) — this is the chat screen's own menu.
+            Box {
+                IconButton(onClick = { showChatMenu = true }) {
+                    Icon(
+                        imageVector = HomeMoreIcon,
+                        contentDescription = strings.v9.chatMenu.chatMenuTitle,
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                DropdownMenu(
+                    expanded = showChatMenu,
+                    onDismissRequest = { showChatMenu = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(strings.v9.chatMenu.chatMenuCopyAll) },
+                        onClick = {
+                            showChatMenu = false
+                            copyMessages(null)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(strings.v9.chatMenu.chatMenuSelectAll) },
+                        onClick = {
+                            showChatMenu = false
+                            selectMode = true
+                            selectedIds = chatMessages.map { it.id }.toSet()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(strings.v9.chatMenu.chatMenuDelete) },
+                        onClick = {
+                            showChatMenu = false
+                            showDeleteConfirm = true
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(strings.v9.chatMenu.chatMenuExport) },
+                        onClick = {
+                            showChatMenu = false
+                            showExportDialog = true
+                        },
+                    )
+                }
             }
             // Avatar: signed in = first letter of the name/email on the
             // gradient; not signed in = logo, tap starts Google Sign-In.
@@ -493,6 +592,31 @@ fun HomeScreen(
             }
         }
 
+        // v9.0 — selection bar (visible only in select mode): count +
+        // copy selected + cancel. Tapping a message toggles it.
+        if (selectMode) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "${selectedIds.size} / ${chatMessages.size}",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                TextButton(onClick = {
+                    copyMessages(selectedIds)
+                    selectMode = false
+                    selectedIds = emptySet()
+                }) { Text(strings.v9.chatMenu.chatMenuCopyAll) }
+                TextButton(onClick = {
+                    selectMode = false
+                    selectedIds = emptySet()
+                }) { Text(strings.dialogs.dlgPlanCancel) }
+            }
+        }
+
         if (chatMessages.isEmpty()) {
             // v8 — greeting, ONLY when there is no chat yet: logo + greeting
             // + the four quick chips in one horizontal scrollable row.
@@ -501,18 +625,40 @@ fun HomeScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
+                // v8.9 — radial glow tipis (biru-ungu, alpha 0.15–0.20)
+                // tepat di belakang logo tengah, menyatu dengan latar gelap.
                 Box(
-                    modifier = Modifier
-                        .size(72.dp)
-                        .clip(CircleShape)
-                        .background(MobiusGradientBrush),
+                    modifier = Modifier.size(220.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.ic_launcher_foreground),
-                        contentDescription = "MOBIUS",
-                        modifier = Modifier.size(64.dp).clip(CircleShape),
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        // v9.0: logo accent from the active theme
+                                        // (same purple/blue in both schemes).
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.10f),
+                                        Color.Transparent,
+                                    ),
+                                ),
+                            ),
                     )
+                    Box(
+                        modifier = Modifier
+                            .size(72.dp)
+                            .clip(CircleShape)
+                            .background(MobiusGradientBrush),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                            contentDescription = "MOBIUS",
+                            modifier = Modifier.size(64.dp).clip(CircleShape),
+                        )
+                    }
                 }
                 Spacer(Modifier.size(16.dp))
                 Text(
@@ -542,99 +688,174 @@ fun HomeScreen(
                     messages = chatMessages,
                     modifier = Modifier.weight(1f),
                     maxHeight = Dp.Unspecified,
+                    selectedIds = if (selectMode) selectedIds else null,
+                    onToggleSelect = if (selectMode) { { msg ->
+                        selectedIds = if (msg.id in selectedIds) selectedIds - msg.id else selectedIds + msg.id
+                    } } else null,
                 )
             } else {
                 Spacer(Modifier.weight(1f))
             }
         }
 
-        // v8 — input pill, pinned at the bottom (never scrolls away):
-        // "+" quick actions | text field | gradient mic button. Below it
-        // the attached file, the attach button, the Run button and the
-        // status/result text — behaviour unchanged from v7.9.
+        // v8.9 — SATU bar input membulat, tanpa garis (soft card #141416),
+        // persis tata letak floating bubble: [+] | kolom teks | Mic |
+        // Kirim (↑). Tombol panjang "Lampirkan file/foto" dan tombol
+        // "Jalankan" DIHAPUS — fungsinya pindah: [+] membuka sheet berisi
+        // "Lampirkan file/foto" + 4 aksi cepat; Kirim (↑) mengirim /
+        // menjalankan perintah. File terlampir, status, dan hasil tetap
+        // tampil di bawah bar seperti sebelumnya.
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(MobiusGradientBrush)
-                        .clickable { showQuickActions = true },
-                    contentAlignment = Alignment.Center,
+            Surface(
+                shape = RoundedCornerShape(28.dp),
+                color = MobiusCard,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
                 ) {
-                    Icon(
-                        imageVector = HomeAddIcon,
-                        contentDescription = strings.homeModel.homeQuickActions,
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp),
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                OutlinedTextField(
-                    value = input,
-                    onValueChange = { input = it },
-                    modifier = Modifier.weight(1f),
-                    placeholder = { Text(strings.home.homePlaceholder) },
-                    leadingIcon = {
+                    IconButton(onClick = { showQuickActions = true }) {
                         Icon(
-                            imageVector = HomeSparkleIcon,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.tertiary,
+                            imageVector = HomeAddIcon,
+                            contentDescription = strings.homeModel.homeQuickActions,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(24.dp),
                         )
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(
-                        onSend = { if (input.isNotBlank()) submitTask(input) },
-                    ),
-                    shape = RoundedCornerShape(28.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-                        cursorColor = MaterialTheme.colorScheme.primary,
-                    ),
-                )
-                Box(
-                    modifier = Modifier
-                        .padding(start = 8.dp)
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(MobiusGradientBrush)
-                        .clickable(enabled = !listening && !running) {
-                            listening = true
-                            voiceHint = null
-                            scope.launch {
-                                val heard = VoiceInput.listenOnce(context)
-                                listening = false
-                                if (heard.isNullOrBlank()) {
-                                    voiceHint = strings.panel.inputVoiceHint
-                                } else {
-                                    input = heard
-                                    submitTask(heard)
+                    }
+                    BasicTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontSize = MaterialTheme.typography.bodyLarge.fontSize,
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(
+                            onSend = { if (input.isNotBlank()) submitTask(input) },
+                        ),
+                        decorationBox = { innerTextField ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = HomeSparkleIcon,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Box(Modifier.weight(1f)) {
+                                    if (input.isEmpty()) {
+                                        Text(
+                                            strings.home.homePlaceholder,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    innerTextField()
                                 }
                             }
                         },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = HomeMicIcon,
-                        contentDescription = strings.panel.inputMic,
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp),
                     )
+                    // v9.2 — press-and-hold mic (WhatsApp voice-note style):
+                    // press down to talk, release to send. A plain Box, NOT
+                    // an IconButton: there is no onClick, so the press can
+                    // never fire a click alongside it — the command is sent
+                    // exactly once per press. Guard keeps the old enabled
+                    // condition (!listening && !running); the dimmed alpha
+                    // keeps the old disabled look while a task runs. While
+                    // pressed the mic tints primary and the listening hint
+                    // below shows; on release, heard text is put in the
+                    // field and submitted (same as the old tap), nothing
+                    // heard / too-short press shows the "type instead" hint
+                    // and submits nothing.
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onPress = {
+                                        if (!listening && !running) {
+                                            listening = true
+                                            voiceHint = null
+                                            val downAt = SystemClock.uptimeMillis()
+                                            val session = VoiceInput.VoicePressSession(context) { heard ->
+                                                listening = false
+                                                if (heard.isNullOrBlank()) {
+                                                    voiceHint = currentStrings.value.panel.inputVoiceHint
+                                                } else {
+                                                    input = heard
+                                                    submitTask(heard)
+                                                }
+                                            }
+                                            if (session.start()) {
+                                                var send = true
+                                                try {
+                                                    awaitRelease()
+                                                } catch (e: CancellationException) {
+                                                    // Dragged off / gesture cancelled:
+                                                    // discard.
+                                                    send = false
+                                                }
+                                                // A very short tap is a tap, not a
+                                                // voice note.
+                                                if (SystemClock.uptimeMillis() - downAt < VoiceInput.VoicePressSession.MIN_PRESS_MS) {
+                                                    send = false
+                                                }
+                                                session.stop(send)
+                                            }
+                                            // (session.start() false: the result
+                                            // callback already ran — hint shown.)
+                                        }
+                                    },
+                                )
+                            }
+                            .alpha(if (running && !listening) 0.38f else 1f),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = HomeMicIcon,
+                            contentDescription = strings.panel.inputMic,
+                            tint = if (listening) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                    val sendEnabled = input.isNotBlank() && !running
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(
+                                brush = if (sendEnabled) MobiusGradientBrush
+                                else Brush.linearGradient(
+                                    // v9.0: disabled button follows the theme
+                                    // (the old dark #26262A was a dark blob on light).
+                                    listOf(
+                                        MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    ),
+                                ),
+                            )
+                            .clickable(enabled = sendEnabled) { submitTask(input) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = HomeArrowUpIcon,
+                            contentDescription = strings.home.homeRun,
+                            tint = if (sendEnabled) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
                 }
             }
             if (listening) {
                 Text(strings.panel.inputListening, style = MaterialTheme.typography.bodySmall)
             }
             voiceHint?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            // v6 (N-UI): attach a file/photo via the system picker (no broad
-            // storage permission). Hidden when LOCAL_FILES is OFF (v5: no attach).
-            if (localFilesOn) {
-                OutlinedButton(
-                    onClick = { pickerLauncher.launch(FilePickerHelper.SUPPORTED_MIME_TYPES) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text(strings.home.homeAttach) }
-            }
             attachedFile?.let { file ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -656,11 +877,6 @@ fun HomeScreen(
             attachError?.let {
                 Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
-            GradientButton(
-                enabled = input.isNotBlank() && !running,
-                onClick = { submitTask(input) },
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text(if (running) strings.home.homeWorking else strings.home.homeRun) }
             status?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             result?.let {
                 val resultColor = when (resultOk) {
@@ -668,7 +884,8 @@ fun HomeScreen(
                     false -> MaterialTheme.colorScheme.error
                     null -> MaterialTheme.colorScheme.onSurface
                 }
-                Text(it, color = resultColor)
+                // v8.9 — hasil bisa diseleksi/di-copy (SelectionContainer).
+                SelectionContainer { Text(it, color = resultColor) }
             }
         }
     }
@@ -725,6 +942,8 @@ fun HomeScreen(
 
     // v8 — quick-actions sheet: the same four actions as the greeting
     // chips; the sheet closes right after one is tapped.
+    // v8.9 — [+] di bar input membuka sheet ini: "Lampirkan file/foto"
+    // pindah ke sini (tombol panjangnya dihapus), di atas 4 aksi cepat.
     if (showQuickActions) {
         ModalBottomSheet(
             onDismissRequest = { showQuickActions = false },
@@ -738,6 +957,19 @@ fun HomeScreen(
                     strings.homeModel.homeQuickActions,
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                 )
+                // v6 (N-UI): attach a file/photo via the system picker (no broad
+                // storage permission). Hidden when LOCAL_FILES is OFF (v5: no attach).
+                if (localFilesOn) {
+                    QuickChip(
+                        HomeDocIcon,
+                        strings.home.homeAttach,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !running,
+                    ) {
+                        showQuickActions = false
+                        pickerLauncher.launch(FilePickerHelper.SUPPORTED_MIME_TYPES)
+                    }
+                }
                 quickActions.forEach { (icon, label, action) ->
                     QuickChip(
                         icon, label,
@@ -753,7 +985,7 @@ fun HomeScreen(
         }
     }
 
-    pendingConfirm?.let { (sender, draft, decision) ->
+    if (activityResumed) pendingConfirm?.let { (sender, draft, decision) ->
         AlertDialog(
             onDismissRequest = { decision.complete(false) },
             title = { Text(strings.dialogs.dlgSendTitle.format(sender)) },
@@ -772,7 +1004,7 @@ fun HomeScreen(
         )
     }
 
-    pendingPlan?.let { (skillName, steps, decision) ->
+    if (activityResumed) pendingPlan?.let { (skillName, steps, decision) ->
         AlertDialog(
             onDismissRequest = { decision.complete(false) },
             title = { Text(strings.dialogs.dlgPlanTitle) },
@@ -797,7 +1029,7 @@ fun HomeScreen(
     }
 
     // (v8.1) Approval bertier + grant (menggantikan AlertDialog Boolean lama).
-    pendingStep?.let { (request, decision) ->
+    if (activityResumed) pendingStep?.let { (request, decision) ->
         ApprovalDialog(
             request = request,
             onDecision = { choice ->
@@ -809,7 +1041,7 @@ fun HomeScreen(
 
     // v6 (O-ALERT): the file is NOT passed on until the user confirms.
     // Only the finding TYPES are named — never a matched value.
-    pendingAttachConfirm?.let { (file, findings) ->
+    if (activityResumed) pendingAttachConfirm?.let { (file, findings) ->
         AlertDialog(
             onDismissRequest = { pendingAttachConfirm = null },
             title = { Text(strings.dialogs.dlgAttachTitle) },
@@ -832,6 +1064,40 @@ fun HomeScreen(
             },
         )
     }
+
+    // v9.0 — delete conversation (same confirmation strings as the
+    // History screen's dialog).
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text(strings.v9.chatMenu.chatMenuDelete) },
+            text = { Text(strings.panel.chatDeleteSessionConfirm) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteConfirm = false
+                    selectMode = false
+                    selectedIds = emptySet()
+                    scope.launch {
+                        activeSessionId?.let { app.memoryStore.deleteSession(it) }
+                    }
+                }) { Text(strings.history.histDelete) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text(strings.panel.panelCancel)
+                }
+            },
+        )
+    }
+
+    // v9.0 — export the active conversation to a file.
+    if (showExportDialog) {
+        ExportFormatDialog(
+            title = strings.homeModel.chatHistoryTitle,
+            rows = ChatExport.rowsFromMessages(chatMessages),
+            onDismiss = { showExportDialog = false },
+        )
+    }
 }
 
 /** One row of the model chain in the model sheet: name left, LIVE status right. */
@@ -844,6 +1110,7 @@ private fun ModelChainRow(label: String, status: String) {
 }
 
 /** Copied verbatim from MainActivity.kt (v7.6 quick chip). */
+// v8.9 — soft card tanpa garis: latar kartu #141416, tanpa border.
 @Composable
 private fun QuickChip(
     icon: ImageVector,
@@ -852,14 +1119,21 @@ private fun QuickChip(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
-    OutlinedButton(
+    Surface(
         onClick = onClick,
         enabled = enabled,
         modifier = modifier.heightIn(min = 48.dp),
         shape = RoundedCornerShape(16.dp),
+        color = MobiusCard,
     ) {
-        Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.width(8.dp))
-        Text(label, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(label, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+        }
     }
 }

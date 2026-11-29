@@ -44,7 +44,7 @@ fun SettingsScreen(app: MobiusApp, onRerunSetup: () -> Unit, onBack: () -> Unit)
     // v7 — language: same DataStore setting the bubble Service reads; a change
     // recomposes both roots immediately (no restart, no reinstall).
     val languageManager = remember { LanguageManager(app.applicationContext) }
-    val lang by languageManager.language.collectAsState(initial = AppLanguage.ID)
+    val lang by languageManager.language.collectAsState(initial = AppLanguage.EN)
     val ttlChoices = listOf(
         strings.settings.setTtl1h to 3_600L,
         strings.settings.setTtl24h to 86_400L,
@@ -115,8 +115,8 @@ fun SettingsScreen(app: MobiusApp, onRerunSetup: () -> Unit, onBack: () -> Unit)
             Text(strings.settings.setAllowCloudDesc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
-        // ---- Fallback model (OpenRouter, v7.2) ----
-        OpenRouterSection(app)
+        // ---- Models (v8.8 — replaces the v7.2 OpenRouter-only section) ----
+        ModelsSection(app)
 
         // ---- Google account (v7.9-ui) ----
         GoogleAccountSection(app)

@@ -7,8 +7,10 @@ import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.mobius.MobiusApp
 import com.mobius.core.AppConfig
+import com.mobius.core.FeatureFlag
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -63,9 +65,23 @@ class NotificationListener : NotificationListenerService() {
     // the watcher must never break notification capture, so the call is wrapped in runCatching.
     private val watcherScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val watcherEngine by lazy { (application as MobiusApp).watcherEngine() }
+    private val featureFlags by lazy { (application as MobiusApp).featureFlags }
+
+    /**
+     * WA notifications are only captured while the WA watcher flag is ON. The flag
+     * defaults to true (see FeatureFlags), so this starts true and follows the flag
+     * via the collector started in [onListenerConnected].
+     */
+    @Volatile
+    private var waWatcherOn = true
+    private var flagJob: Job? = null
 
     override fun onListenerConnected() {
         NotificationCache.listenerConnected = true
+        flagJob?.cancel()
+        flagJob = watcherScope.launch {
+            featureFlags.isEnabled(FeatureFlag.WA_WATCHER).collect { waWatcherOn = it }
+        }
         try {
             activeNotifications?.forEach { capture(it) }
         } catch (e: Exception) {
@@ -78,6 +94,7 @@ class NotificationListener : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        flagJob?.cancel()
         watcherScope.cancel()
         super.onDestroy()
     }
@@ -92,6 +109,11 @@ class NotificationListener : NotificationListenerService() {
         val n = sbn.notification ?: return
         if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
         if (n.flags and Notification.FLAG_ONGOING_EVENT != 0) return
+
+        // WA notifications are only captured while the WA watcher is ON: with the
+        // watcher off, MOBIUS must not read, cache, or act on WhatsApp messages.
+        // Notifications from other apps are still cached (they feed task context).
+        if (!waWatcherOn && sbn.packageName in AppConfig.WHATSAPP_PACKAGES) return
 
         val extras = n.extras
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()

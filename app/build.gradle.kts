@@ -21,11 +21,30 @@ android {
         applicationId = "com.mobius"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 15
+        versionName = "9.2.4"
 
         buildConfigField("String", "APP_NAME", "\"$mobiusAppName\"")
         resValue("string", "app_name", mobiusAppName)
+    }
+
+    // v9.2.1 (29 Nov 2026) — debug keystore PERSISTEN.
+    // Gradle/Android cari debug keystore di $user.home/.android/ — tapi
+    // user.home ikut passwd root (/root), BUKAN $HOME, dan /root HILANG tiap
+    // ganti VM. Tiap VM baru bikin keystore baru → kunci tanda tangan berubah
+    // → Android menolak update ("paket bentrok"), Tuan harus uninstall +
+    // install ulang + masukkan lagi key/skill/rule. Itu sebabnya v9 selalu
+    // bentrok saat update. Blok ini mengunci debug build ke keystore di
+    // /home/hatch/.android/debug.keystore (persisten, kunci v9.2.1,
+    // SHA-256 46:A5:04:55:…). JANGAN ubah path ini. -Duser.home TIDAK
+    // bekerja untuk ini (dicoba 29 Nov, plugin tetap memakai /root).
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("/home/hatch/.android/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildTypes {
@@ -100,4 +119,15 @@ dependencies {
     // ML Kit text recognition, bundled Latin model: runs fully on-device, no
     // network, no Play Services download. Used ONLY by SensitiveDataScanner.scanImage.
     implementation("com.google.mlkit:text-recognition:16.0.1")
+
+    // --- Unit tests ---
+    // Only JUnit: MobiusStringsParamCountTest uses plain Java reflection
+    // (no kotlin-reflect, no Robolectric, no Android calls).
+    testImplementation("junit:junit:4.13.2")
+    // Real org.json for JVM unit tests: the android.jar on the test classpath
+    // is the mockable one — JSONObject.optString etc. throw "not mocked",
+    // so parseSkill() (which catches Exception -> null) can never be tested
+    // without this. Runtime on the phone is unaffected (framework org.json).
+    // (v8.7: AlarmSkillJsonTest needs it.)
+    testImplementation("org.json:json:20240303")
 }

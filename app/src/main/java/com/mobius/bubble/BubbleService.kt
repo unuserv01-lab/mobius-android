@@ -51,6 +51,8 @@ import com.mobius.core.TaskHooks
 import com.mobius.core.TaskOutcome
 import com.mobius.ui.AppLanguage
 import com.mobius.ui.LanguageManager
+import com.mobius.ui.AppTheme
+import com.mobius.ui.ThemeManager
 import com.mobius.ui.LocalStrings
 import com.mobius.ui.MainActivity
 import com.mobius.ui.MobiusTheme
@@ -92,6 +94,18 @@ class BubbleService : Service() {
     private val chipText = mutableStateOf<String?>(null)
     private val working = mutableStateOf(false)
     private var chipJob: Job? = null
+    // v9.0 — the RUNNING TASK's Job (separate from chipJob, which only
+    // clears the short-reply chip text after 5 s). The bubble logo becomes
+    // a spinning stop button while a task runs; tapping it cancels this
+    // Job. [taskSeq] guards the finally block: a superseded task must not
+    // clear `working` while its replacement still runs. [cancelKind]
+    // tells the CancellationException catch WHY the job died: "user"
+    // (stop button → status becomes "Cancelled"), "superseded" (a new
+    // submit replaced it → stay silent, the new task owns the status),
+    // null (anything else → the old error path).
+    private var taskJob: Job? = null
+    private var taskSeq = 0L
+    private var cancelKind: String? = null
 
     // v6 (F): voice output — speaks the assistant's short result (no-op when VOICE_OUTPUT is OFF).
     private val voiceOutput by lazy { VoiceOutput(this).also { it.start() } }
@@ -104,10 +118,14 @@ class BubbleService : Service() {
     private val autoScrollOn = mutableStateOf(true)
     private val chatHistoryOn = mutableStateOf(true)
     private val localFilesOn = mutableStateOf(true)
-    // v7 — language (same DataStore the launcher Activity reads; default ID)
+    // v7 — language (same DataStore the launcher Activity reads; default EN, v9.0)
     // and the unread-reply badge count (local UI state only, never persisted).
     private val languageManager by lazy { LanguageManager(applicationContext) }
-    private val language = mutableStateOf(AppLanguage.ID)
+    private val language = mutableStateOf(AppLanguage.EN) // v9.0: English default
+    // v9.0 — theme (same DataStore pattern; default DARK). The bubble
+    // follows the drawer theme switch like the Activity does.
+    private val themeManager by lazy { ThemeManager(applicationContext) }
+    private val theme = mutableStateOf(AppTheme.DARK)
     private val unreadCount = mutableStateOf(0)
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -134,6 +152,8 @@ class BubbleService : Service() {
                     startAsForeground()
                 }
             }
+            // v9.0: theme follows the drawer switch (same DataStore pattern).
+            launch { themeManager.theme.collect { theme.value = it } }
         }
     }
 
@@ -194,13 +214,16 @@ class BubbleService : Service() {
             CompositionLocalProvider(LocalStrings provides stringsFor(language.value)) {
                 // v8.1 — core (RemoteGateway) reads the same language as the UI.
                 SideEffect { currentStrings = stringsFor(language.value) }
-                MobiusTheme {
+                MobiusTheme(darkTheme = theme.value == AppTheme.DARK) {
                     BubbleView(
                         status = chipText.value,
                         working = working.value,
                         // v6 (G): visible Stop button while the loop runs.
                         autoScrolling = autoScrolling.value,
                         onStopAutoScroll = { autoScrollWorker.stop() },
+                        // v9.0 (E): while a task runs the logo is a spinning
+                        // stop button; tapping it cancels the task.
+                        onStopTask = ::onStopTask,
                         // v7: unread-reply badge above the chip.
                         unreadCount = unreadCount.value,
                     )
@@ -240,16 +263,11 @@ class BubbleService : Service() {
             CompositionLocalProvider(LocalStrings provides stringsFor(language.value)) {
                 // v8.1 — core (RemoteGateway) reads the same language as the UI.
                 SideEffect { currentStrings = stringsFor(language.value) }
-                MobiusTheme {
+                MobiusTheme(darkTheme = theme.value == AppTheme.DARK) {
                     BubblePanel(
                     state = panelState.value,
                     onSubmit = ::onSubmit,
                     onClose = ::onPanelClose,
-                    onVoice = { consumer ->
-                        serviceScope.launch {
-                            consumer(VoiceInput.listenOnce(this@BubbleService))
-                        }
-                    },
                     // v6 (M-UI): same conversation as Home.
                     messages = chatMessages.value,
                     chatHistoryOn = chatHistoryOn.value,
@@ -303,13 +321,18 @@ class BubbleService : Service() {
         // accessibility service must see the target app, not our own overlay.
         closePanel()
         chipJob?.cancel()
+        // v9.0 — one task at a time: a new submit supersedes the running
+        // one (its catch stays silent — the new task owns the status now).
+        taskJob?.let { cancelKind = "superseded"; it.cancel() }
+        taskJob = null
         working.value = true
         chipText.value = stringsFor(language.value).bubble.bubbleWorking
         // v6 (F + G): a new task starts — stop any speech and the scroll loop.
         voiceOutput.stop()
         autoScrollWorker.stop()
         val app = application as MobiusApp
-        serviceScope.launch {
+        val seq = ++taskSeq
+        taskJob = serviceScope.launch {
             try {
                 // v6 (M-UI): record the user turn; no-op when CHAT_HISTORY is OFF.
                 app.memoryStore.addChatMessage("user", text)
@@ -325,17 +348,49 @@ class BubbleService : Service() {
                 // failure outcome matters more than cancellation propagation.
                 // showOutcome clears the status text before opening any panel,
                 // so the status is replaced even if the panel cannot open.
-                val prefix = stringsFor(language.value).bubble.bubbleErrorPrefix
-                showOutcome(TaskOutcome(false, prefix + (e.message ?: e.javaClass.simpleName)))
+                when (cancelKind) {
+                    // v9.0 — the user tapped the spinning stop logo: the
+                    // status becomes "Cancelled", not an error.
+                    "user" -> showOutcome(
+                        TaskOutcome(false, stringsFor(language.value).v9.bubbleStop.bubbleCancelled)
+                    )
+                    // Superseded by a newer submit: silent, the new task owns the status.
+                    "superseded" -> Unit
+                    else -> {
+                        val prefix = stringsFor(language.value).bubble.bubbleErrorPrefix
+                        showOutcome(TaskOutcome(false, prefix + (e.message ?: e.javaClass.simpleName)))
+                    }
+                }
+                cancelKind = null
             } catch (e: Exception) {
                 // submit() already converts AI failures into outcomes; this is only a
                 // last-resort guard so a stray exception never kills the bubble service.
                 val prefix = stringsFor(language.value).bubble.bubbleErrorPrefix
                 showOutcome(TaskOutcome(false, prefix + (e.message ?: e.javaClass.simpleName)))
             } finally {
-                working.value = false
+                // v9.0 — only the LATEST task clears `working`: a superseded
+                // task's finally must not switch the spinner off while its
+                // replacement still runs.
+                if (seq == taskSeq) {
+                    working.value = false
+                    taskJob = null
+                }
             }
         }
+    }
+
+    /**
+     * v9.0 (E) — the bubble logo is a spinning stop button while a task
+     * runs. Tapping it cancels the running task; the status becomes
+     * "Cancelled" (see the CancellationException catch in [onSubmit])
+     * instead of getting stuck on "Understanding your request...".
+     * No-op when no task is running. The auto-scroll Stop button is
+     * separate and untouched.
+     */
+    private fun onStopTask() {
+        val job = taskJob ?: return
+        cancelKind = "user"
+        job.cancel()
     }
 
     /**

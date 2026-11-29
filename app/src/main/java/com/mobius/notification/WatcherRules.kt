@@ -32,8 +32,13 @@ data class WatcherRule(
     val name: String,
     /** Substring of the incoming message text, case-insensitive. Blank = don't filter on text. */
     val matchText: String,
-    /** Substring of the sender name, case-insensitive. Blank = any sender. */
-    val sender: String,
+    /**
+     * Sender names, one rule can cover several contacts. A rule matches the incoming
+     * sender when ANY name is a case-insensitive substring of it. Empty = any sender
+     * (used together with [matchText]). Old rules stored a single "sender" string;
+     * parse() reads it as a one-element list, so they keep working.
+     */
+    val senders: List<String>,
     /** The EXACT text sent as the reply. Never altered by AI (see WatcherEngine). */
     val replyTemplate: String,
     /** True = send immediately on match, no confirmation. False = hold a draft for approval. */
@@ -51,28 +56,28 @@ class WatcherRules(context: Context) {
 
     /**
      * Adds a rule. Returns the created rule, or null when the input is invalid:
-     * replyTemplate must be non-blank, and at least one of matchText / sender must be
+     * replyTemplate must be non-blank, and at least one of matchText / senders must be
      * non-blank (a rule matching EVERYTHING is refused — it would reply to all of WA).
      * A blank name becomes "Aturan N". autoSend defaults to FALSE (safe default).
      */
     suspend fun addRule(
         name: String,
         matchText: String,
-        sender: String,
+        senders: List<String>,
         replyTemplate: String,
         autoSend: Boolean = false,
     ): WatcherRule? {
         val template = replyTemplate.trim()
         if (template.isEmpty()) return null
         val match = matchText.trim()
-        val from = sender.trim()
+        val from = senders.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (match.isEmpty() && from.isEmpty()) return null
         val existing = currentRules()
         val rule = WatcherRule(
             id = UUID.randomUUID().toString(),
             name = name.trim().ifEmpty { "Aturan ${existing.size + 1}" },
             matchText = match,
-            sender = from,
+            senders = from,
             replyTemplate = template,
             autoSend = autoSend,
             enabled = true,
@@ -106,12 +111,16 @@ class WatcherRules(context: Context) {
     private suspend fun save(rules: List<WatcherRule>) {
         val arr = JSONArray()
         for (r in rules) {
+            val sendersArr = JSONArray()
+            for (s in r.senders) sendersArr.put(s)
             arr.put(
                 JSONObject()
                     .put("id", r.id)
                     .put("name", r.name)
                     .put("matchText", r.matchText)
-                    .put("sender", r.sender)
+                    .put("senders", sendersArr)
+                    // Legacy single-sender field, kept for downgrade safety: the first sender.
+                    .put("sender", r.senders.firstOrNull().orEmpty())
                     .put("replyTemplate", r.replyTemplate)
                     .put("autoSend", r.autoSend)
                     .put("enabled", r.enabled)
@@ -123,15 +132,17 @@ class WatcherRules(context: Context) {
     companion object {
         /**
          * A rule matches when it is enabled and EVERY non-blank criterion matches
-         * (case-insensitive substring). First enabled match wins in the engine.
+         * (case-insensitive substring). The sender criterion matches when ANY name in
+         * the rule's senders list is a substring of the incoming sender; an empty
+         * senders list means any sender. First enabled match wins in the engine.
          */
         fun matches(rule: WatcherRule, sender: String, text: String): Boolean {
             if (!rule.enabled) return false
             if (rule.matchText.isNotBlank() &&
                 !text.contains(rule.matchText, ignoreCase = true)
             ) return false
-            if (rule.sender.isNotBlank() &&
-                !sender.contains(rule.sender, ignoreCase = true)
+            if (rule.senders.isNotEmpty() &&
+                rule.senders.none { sender.contains(it, ignoreCase = true) }
             ) return false
             return true
         }
@@ -144,11 +155,18 @@ class WatcherRules(context: Context) {
                     val o = arr.optJSONObject(i) ?: return@mapNotNull null
                     val template = o.optString("replyTemplate").trim()
                     if (template.isEmpty()) return@mapNotNull null
+                    // New format: "senders" JSON array. Old format (v9.1 and earlier):
+                    // a single "sender" string — read it as a one-element list.
+                    val senders = o.optJSONArray("senders")?.let { sendersArr ->
+                        (0 until sendersArr.length())
+                            .mapNotNull { j -> sendersArr.optString(j).trim().takeIf { it.isNotEmpty() } }
+                    } ?: o.optString("sender").trim().takeIf { it.isNotEmpty() }?.let { listOf(it) }
+                        ?: emptyList()
                     WatcherRule(
                         id = o.optString("id").ifEmpty { UUID.randomUUID().toString() },
                         name = o.optString("name").ifEmpty { "Aturan" },
                         matchText = o.optString("matchText"),
-                        sender = o.optString("sender"),
+                        senders = senders,
                         replyTemplate = template,
                         autoSend = o.optBoolean("autoSend", false),
                         enabled = o.optBoolean("enabled", true),

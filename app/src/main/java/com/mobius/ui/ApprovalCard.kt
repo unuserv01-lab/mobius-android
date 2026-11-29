@@ -71,10 +71,13 @@ private fun tierLabel(tier: RiskTier, s: MobiusStrings): String = when (tier) {
     RiskTier.SENSITIVE -> s.approval.apvTierSensitive
 }
 
+@androidx.compose.runtime.Composable
 private fun tierColor(tier: RiskTier): Color = when (tier) {
     RiskTier.SAFE -> MobiusSuccess
     RiskTier.MODERATE -> MobiusWarning
-    RiskTier.SENSITIVE -> Color(0xFFEF5350) // error tema (MainActivity MobiusColors)
+    // v9.0: error red from the active theme, not a hardcoded value
+    // (the dark #EF5350 is too light for the light theme's error slot).
+    RiskTier.SENSITIVE -> MaterialTheme.colorScheme.error
 }
 
 private fun tierHint(tier: RiskTier, s: MobiusStrings): String = when (tier) {
@@ -87,6 +90,101 @@ private fun scopeLabel(scope: GrantScope, s: MobiusStrings): String = when (scop
     GrantScope.ONCE -> s.approval.apvScopeOnce
     GrantScope.CHAT -> s.approval.apvScopeChat
     GrantScope.FOREVER -> s.approval.apvScopeForever
+}
+
+/**
+ * Isi judul dialog/kartu approval: judul + badge tier (dot warna + label).
+ * Dipakai [ApprovalDialog] dan [ApprovalInlineCard] agar label tidak
+ * terduplikasi.
+ */
+@Composable
+private fun ApprovalTitleContent(request: ApprovalRequest) {
+    val s = LocalStrings.current
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // v8.7 — explicit color: the approval title is read inside the
+        // bubble panel too, where a bare Text() fell back to black.
+        Text(s.approval.apvTitle, color = MaterialTheme.colorScheme.onSurface)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(tierColor(request.tier)),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                tierLabel(request.tier, s),
+                style = MaterialTheme.typography.labelLarge,
+                color = tierColor(request.tier),
+            )
+        }
+    }
+}
+
+/**
+ * Isi utama approval: deskripsi + daftar aksi yang ditahan + hint
+ * (asal tugas + petunjuk tier) + pilihan grant (ONCE/CHAT/FOREVER,
+ * SENSITIVE tanpa FOREVER). Dipakai [ApprovalDialog] dan
+ * [ApprovalInlineCard].
+ */
+@Composable
+private fun ApprovalBodyContent(
+    request: ApprovalRequest,
+    scope: GrantScope,
+    onScopeChange: (GrantScope) -> Unit,
+) {
+    val s = LocalStrings.current
+    val originLabel = if (request.origin == "laptop") s.approval.apvFromLaptop else s.approval.apvOnPhone
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // v8.7 — explicit color: the approval description is the text the
+        // user must read before approving; it must never fall back to black.
+        Text(request.description, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+        if (request.pendingActions.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                request.pendingActions.forEach { action ->
+                    Text("• $action", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+                }
+            }
+        }
+        Text(
+            "${s.approval.apvTaskWord} $originLabel. ${tierHint(request.tier, s)}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (request.tier != RiskTier.SAFE) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    s.approval.apvRememberTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                listOf(GrantScope.ONCE, GrantScope.CHAT, GrantScope.FOREVER).forEach { option ->
+                    val disabled = option == GrantScope.FOREVER &&
+                        request.tier == RiskTier.SENSITIVE
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        RadioButton(
+                            selected = scope == option,
+                            onClick = { if (!disabled) onScopeChange(option) },
+                            enabled = !disabled,
+                        )
+                        Text(
+                            scopeLabel(option, s) +
+                                if (disabled) s.approval.apvScopeForeverUnavailable else "",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (disabled) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -109,28 +207,9 @@ fun ApprovalDialog(
     if (request.tier == RiskTier.SENSITIVE && scope == GrantScope.FOREVER) {
         scope = GrantScope.CHAT
     }
-    val originLabel = if (request.origin == "laptop") s.approval.apvFromLaptop else s.approval.apvOnPhone
     AlertDialog(
         onDismissRequest = { onDecision(ApprovalDecision(false, GrantScope.ONCE)) },
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(s.approval.apvTitle)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(tierColor(request.tier)),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        tierLabel(request.tier, s),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = tierColor(request.tier),
-                    )
-                }
-            }
-        },
+        title = { ApprovalTitleContent(request) },
         text = {
             Column(
                 Modifier
@@ -138,51 +217,7 @@ fun ApprovalDialog(
                     .heightIn(max = 420.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(request.description, style = MaterialTheme.typography.bodyMedium)
-                if (request.pendingActions.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        request.pendingActions.forEach { action ->
-                            Text("• $action", style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
-                Text(
-                    "${s.approval.apvTaskWord} $originLabel. ${tierHint(request.tier, s)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (request.tier != RiskTier.SAFE) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            s.approval.apvRememberTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        listOf(GrantScope.ONCE, GrantScope.CHAT, GrantScope.FOREVER).forEach { option ->
-                            val disabled = option == GrantScope.FOREVER &&
-                                request.tier == RiskTier.SENSITIVE
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                RadioButton(
-                                    selected = scope == option,
-                                    onClick = { if (!disabled) scope = option },
-                                    enabled = !disabled,
-                                )
-                                Text(
-                                    scopeLabel(option, s) +
-                                        if (disabled) s.approval.apvScopeForeverUnavailable else "",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = if (disabled) {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
+                ApprovalBodyContent(request, scope, onScopeChange = { scope = it })
             }
         },
         confirmButton = {
@@ -199,6 +234,57 @@ fun ApprovalDialog(
             ) { Text(s.approval.apvReject) }
         },
     )
+}
+
+/**
+ * v8.5 — Kartu approval INLINE (tanpa Dialog) untuk panel bubble.
+ *
+ * Panel bubble di-host BubbleService (Service, bukan Activity) sehingga
+ * Dialog apa pun di komposisinya crash BadTokenException (token window
+ * null — terbukti 26 Nov 2026 19:21:31). Kartu ini berisi konten yang
+ * SAMA dengan [ApprovalDialog] — judul + badge tier + deskripsi +
+ * daftar aksi + hint + pilihan grant + tombol Setuju/Tolak — tapi
+ * sebagai konten biasa di dalam Surface panel, tanpa AlertDialog.
+ * Isi yang bisa di-scroll dibatasi 320 dp seperti body panel lainnya.
+ *
+ * @param onDecision dipanggil tepat sekali dengan keputusan pengguna
+ *   (approved + scope yang dipilih); tolak = ApprovalDecision(false, ONCE).
+ */
+@Composable
+fun ApprovalInlineCard(
+    request: ApprovalRequest,
+    onDecision: (ApprovalDecision) -> Unit,
+) {
+    val s = LocalStrings.current
+    var scope by remember { mutableStateOf(GrantScope.ONCE) }
+    // SENSITIVE tidak pernah boleh FOREVER (sama seperti ApprovalDialog).
+    if (request.tier == RiskTier.SENSITIVE && scope == GrantScope.FOREVER) {
+        scope = GrantScope.CHAT
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        ApprovalTitleContent(request)
+        Column(
+            Modifier
+                .verticalScroll(rememberScrollState())
+                .heightIn(max = 320.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            ApprovalBodyContent(request, scope, onScopeChange = { scope = it })
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            TextButton(
+                onClick = { onDecision(ApprovalDecision(false, GrantScope.ONCE)) },
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                ),
+                modifier = Modifier.weight(1f),
+            ) { Text(s.approval.apvReject) }
+            GradientButton(
+                onClick = { onDecision(ApprovalDecision(true, scope)) },
+                modifier = Modifier.weight(1f),
+            ) { Text(s.approval.apvApprove) }
+        }
+    }
 }
 
 /**

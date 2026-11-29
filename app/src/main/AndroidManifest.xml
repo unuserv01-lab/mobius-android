@@ -49,9 +49,24 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Mobius"
         android:usesCleartextTraffic="true">
-        <!-- v6 remote gateway: the laptop bridge is plain HTTP on the home LAN
-             (no TLS by design, LAN-only) — cleartext must be allowed or every
-             bridge call fails with "Cleartext HTTP traffic not permitted". -->
+        <!-- v6 remote gateway + v8.1 hardening note (audit P2, 26 Nov 2026):
+             the laptop bridge is plain HTTP on the home LAN (no TLS by
+             design, LAN-only) — cleartext must be allowed or every bridge
+             call fails with "Cleartext HTTP traffic not permitted".
+             WHY NOT a networkSecurityConfig domain-config instead: the
+             bridge host is typed by Tuan in Settings (any RFC1918 LAN IP,
+             e.g. 192.168.1.x) and Android's domain-config matches literal
+             hosts only — no CIDR/range syntax — so no static config can
+             name "whatever LAN IP Tuan configured" without either breaking
+             his pairing (one hard-coded IP) or being a no-op. The scoping
+             therefore lives in CODE, not here: RemoteGateway
+             .normalizeAddress() refuses any non-LAN host fail-closed, so
+             the cleartext X-Mobius-Token is never sent to a public host.
+             All other traffic in this app is HTTPS (OpenRouter / Google
+             APIs), so this flag only ever enables cleartext to a LAN host.
+             Do NOT "fix" this by adding a domain-config for a single IP —
+             it will break the bridge the moment the laptop gets a
+             different DHCP address. -->
 
         <activity
             android:name=".ui.MainActivity"
@@ -105,6 +120,20 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
         </service>
+
+        <!-- v9.0 — FileProvider for exported files (chat / history / log):
+             the share sheet gets a content:// URI for a file under
+             getExternalFilesDir(DOWNLOADS), read-only, no other paths.
+             No WRITE_EXTERNAL_STORAGE permission needed (app-private dir). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.mobius.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- Reads notifications (e.g. WhatsApp). Enabled by the user only. -->
         <service

@@ -20,7 +20,6 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
-import java.util.UUID
 
 private val Context.remoteGatewayDataStore: DataStore<Preferences> by preferencesDataStore(name = "remote_gateway")
 
@@ -36,6 +35,17 @@ private val Context.remoteGatewayDataStore: DataStore<Preferences> by preference
  * — separate from PermissionManager's "mobius_prefs" and from the "feature_flags" store.
  * The token is entered by Tuan in Settings and stored in DataStore only: it is never
  * hard-coded, never logged, and never sent anywhere except the bridge itself.
+ *
+ * LAN-ONLY GUARD (v8.1, audit P2): the bridge address is typed by Tuan in
+ * Settings, so it can be ANY host — including a public one by mistake. The
+ * token travels in cleartext (HTTP, no TLS by design), so [normalizeAddress]
+ * refuses any host that is not a LAN host (RFC1918 / loopback / link-local /
+ * .local / single-label name) fail-closed: the call degrades to
+ * "Bridge tidak terjangkau" and the token is never sent. Android's static
+ * network-security config cannot express "any RFC1918 address"
+ * (domain-config matches literal hosts only, no CIDR), which is why the
+ * scoping lives here in code instead of in the manifest — see the
+ * usesCleartextTraffic comment in AndroidManifest.xml.
  *
  * Degradation contract: if the bridge cannot be reached, [sendTaskAndWait] returns a
  * CLEAR Indonesian message ("Bridge tidak terjangkau — lanjut lokal saja") instead of
@@ -301,10 +311,15 @@ class RemoteGateway(
 
     /** Kirim ulang tugas yang disetujui (approved=true + approvalId) + poll hasil akhir. */
     private suspend fun finishApprovedRound(originalText: String, awaiting: RemoteApprovalRequest): String {
+        // approvalId HARUS berasal dari laptop. Bila kosong: gagal jujur,
+        // jangan kirim apa pun ke bridge (tanpa approvalId, laptop tidak
+        // bisa mencocokkan persetujuan ini dengan aksi yang ditahan).
+        val approvalId = awaiting.approvalId?.takeIf { it.isNotBlank() }
+            ?: return currentStrings.gateway.gwApprovalIdMissing
         val approvedText = runCatching {
             JSONObject(originalText).apply {
                 put("approved", true)
-                put("approvalId", awaiting.approvalId ?: UUID.randomUUID().toString())
+                put("approvalId", approvalId)
             }.toString()
         }.getOrNull() ?: return currentStrings.gateway.gwResendFailed
         val second = runBrowserRound(approvedText) ?: return MSG_UNREACHABLE
@@ -453,13 +468,58 @@ class RemoteGateway(
 
     /**
      * Trims trailing slashes; prepends "http://" when no scheme is given.
-     * Returns null when the address is blank.
+     * Returns null when the address is blank, malformed, or NOT a LAN host
+     * (see [isLanHost]) — fail-closed, so the cleartext token is never sent
+     * to a public host. Callers treat null as "bridge unreachable".
      */
     private fun normalizeAddress(raw: String): String? {
         val trimmed = raw.trim().trimEnd('/')
         if (trimmed.isBlank()) return null
-        return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed
+        val withScheme = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed
         else "http://$trimmed"
+        val host = runCatching { URI(withScheme).host }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: return null
+        if (!isLanHost(host)) {
+            // Host only, never the token: safe to log, and it tells Tuan
+            // (via logcat) why his bridge address was refused.
+            Log.w(TAG, "Bridge address is not a LAN host — refusing: $host")
+            return null
+        }
+        return withScheme
+    }
+
+    /**
+     * True when [host] can only resolve on the local network. Allowed:
+     * loopback, RFC1918 private IPv4, link-local, CGNAT 100.64/10
+     * (Tailscale / carrier-grade NAT — not publicly routable), IPv6
+     * loopback / link-local / unique-local, `.local` (mDNS) names, and
+     * single-label hostnames (a laptop NetBIOS name — no dot, so it
+     * cannot be a public DNS name). Anything else (public IP, dotted
+     * public DNS name) is refused: the bridge is LAN-only by design.
+     */
+    private fun isLanHost(host: String): Boolean {
+        val h = host.lowercase()
+        if (h == "localhost" || h == "::1") return true
+        if (h.endsWith(".local")) return true
+        // Single-label hostname: no dot and no colon (not an IP literal).
+        if (!h.contains('.') && !h.contains(':')) return true
+        val v4 = h.split('.')
+        if (v4.size == 4 && v4.all { s -> s.toIntOrNull()?.let { it in 0..255 } == true }) {
+            val a = v4[0].toInt()
+            val b = v4[1].toInt()
+            return a == 10 || a == 127 ||
+                (a == 172 && b in 16..31) ||
+                (a == 192 && b == 168) ||
+                (a == 169 && b == 254) ||
+                (a == 100 && b in 64..127)
+        }
+        // IPv6 literal: loopback, link-local fe80::/10, unique-local fc00::/7.
+        if (h.contains(':')) {
+            return h == "::1" || h.startsWith("fe8") || h.startsWith("fe9") ||
+                h.startsWith("fea") || h.startsWith("feb") ||
+                h.startsWith("fc") || h.startsWith("fd")
+        }
+        return false
     }
 
     companion object {
@@ -477,9 +537,9 @@ class RemoteGateway(
         const val MSG_UNAUTHORIZED = "Token bridge salah — periksa token di Settings, lanjut lokal saja"
         const val MSG_TASK_FAILED = "Tugas gagal di laptop — lanjut lokal saja"
         const val MSG_TASK_FAILED_PREFIX = "Tugas gagal di laptop"
-        const val MSG_TIMEOUT = "Bridge tidak menjawab dalam 60 detik — lanjut lokal saja"
+        const val MSG_TIMEOUT = "Bridge tidak menjawab dalam 120 detik — lanjut lokal saja"
 
-        const val DEFAULT_POLL_TIMEOUT_MS = 60_000L
+        const val DEFAULT_POLL_TIMEOUT_MS = 120_000L
         private const val POLL_INTERVAL_MS = 3_000L
         private const val HEALTH_TIMEOUT_MS = 5_000
         private const val CONNECT_TIMEOUT_MS = 5_000

@@ -12,8 +12,9 @@ import com.mobius.agent.AgentFactory
 import com.mobius.ai.AIRouter
 import com.mobius.ai.CloudAI
 import com.mobius.ai.OnDeviceAI
-import com.mobius.ai.OpenRouterAI
+import com.mobius.ai.OpenAiCompatibleAI
 import com.mobius.core.ContextManager
+import com.mobius.core.CrashReporter
 import com.mobius.core.FeatureFlags
 import com.mobius.core.MemoryStore
 import com.mobius.core.Orchestrator
@@ -38,7 +39,7 @@ class MobiusApp : Application() {
     val permissions by lazy { PermissionManager(this) }
     val featureFlags by lazy { FeatureFlags(this) }
     val onDeviceAI by lazy { OnDeviceAI() }
-    val aiRouter by lazy { AIRouter(onDeviceAI, CloudAI(), permissions, memoryStore, OpenRouterAI()) }
+    val aiRouter by lazy { AIRouter(onDeviceAI, CloudAI(), permissions, memoryStore, OpenAiCompatibleAI()) }
     val skillRegistry by lazy { SkillRegistry(this, memoryStore) }
     val skillRunner by lazy { SkillRunner() }
     val orchestrator by lazy {
@@ -57,6 +58,10 @@ class MobiusApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // (v8.3 ITEM 4) Penangkap crash: pasang PALING AWAL supaya crash
+        // di init berikutnya (App Check, WorkManager, purge) ikut tercatat
+        // ke filesDir/crash-last.txt sebelum proses mati.
+        CrashReporter.installUncaughtHandler(this)
         installAppCheck()
         scheduleTtlCleanup()
         // Purge anything that expired while the app was closed.

@@ -50,7 +50,7 @@ fun GoogleAccountSection(app: MobiusApp) {
     // Same language source as SettingsScreen (v7): the DataStore setting,
     // not the system locale — so the card follows the app language.
     val languageManager = remember { LanguageManager(app.applicationContext) }
-    val lang by languageManager.language.collectAsState(initial = AppLanguage.ID)
+    val lang by languageManager.language.collectAsState(initial = AppLanguage.EN)
     val s = if (lang == AppLanguage.EN) GoogleAccountStringsEn else GoogleAccountStringsId
 
     var signedIn by remember { mutableStateOf(GoogleAuth.isSignedIn()) }

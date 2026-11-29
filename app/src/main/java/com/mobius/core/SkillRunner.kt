@@ -2,6 +2,7 @@ package com.mobius.core
 
 import android.os.SystemClock
 import com.mobius.accessibility.MobiusAccessibilityService
+import com.mobius.agent.FetchPageTool
 import com.mobius.ai.GoogleApi
 import com.mobius.ai.GoogleAuth
 import kotlinx.coroutines.delay
@@ -50,6 +51,9 @@ import org.json.JSONObject
  *   - (v8.1) dispatches the alarm tool (setAlarm) to [Tool.setAlarm]:
  *     system AlarmClock intent + read-back of the alarm list. The registry
  *     check above also applies to setAlarm (it opens the Clock app).
+ *   - (v8.7) the alarm skill now dispatches setAlarmUi to
+ *     [Tool.setAlarmUi] instead: the Clock app's own UI (MIUI blocks the
+ *     SET_ALARM intent). Same registry check, same read-back rule.
  *
  * The LLM never runs here. Its only jobs stay where they were: picking the skill + filling
  * params ([TaskRouter]) and summarizing the structured result ([AIRouter], only when the skill
@@ -205,7 +209,9 @@ class SkillRunner(private val remoteGateway: RemoteGateway? = null) {
                 // (v8.1) setAlarm ikut dicek: tool itu membuka aplikasi Jam
                 // (intent SET + read-back daftar alarm), jadi registry yang
                 // sama berlaku; penegakan terakhir ada di Tool.setAlarm.
-                if (step.tool == "launchApp" || step.tool == "setAlarm") {
+                // (v8.7) setAlarmUi juga: tool itu membuka aplikasi Jam dan
+                // menggerakkan UI-nya (penegakan terakhir ada di Tool.setAlarmUi).
+                if (step.tool == "launchApp" || step.tool == "setAlarm" || step.tool == "setAlarmUi") {
                     val pkg = resolved["package"].orEmpty()
                     val ctx = MobiusAccessibilityService.instance?.applicationContext
                     if (ctx != null && pkg.isNotBlank()) {
@@ -324,6 +330,10 @@ class SkillRunner(private val remoteGateway: RemoteGateway? = null) {
                 "docsRead" -> googleReadDoc(args.require("docId"))
                 // (v7.9-tambahan) "Buka di laptop": POST /task ke bridge, tanpa Tool layar.
                 "browserNavigate" -> openOnLaptop(args.require("url"))
+                // (v9.2.4) Baca halaman web langsung (GET) — tool jaringan, tanpa
+                // Tool layar; halaman yang tidak terbaca lewat aksesibilitas
+                // (Alibaba, WebView) tetap bisa dibaca dari HTML-nya.
+                "fetch_page" -> FetchPageTool.fetch(args.require("url"))
                 // Unreachable (name sudah dicek di GOOGLE_API_TOOLS), tapi
                 // when-expression butuh else.
                 else -> ToolResult(false, "Unknown tool: $name")
@@ -352,6 +362,20 @@ class SkillRunner(private val remoteGateway: RemoteGateway? = null) {
         // notPossible, bukan ditebak. maxRetries skill ini 0: jangan pernah
         // retry setAlarm (bisa jadi alarm ganda).
         "setAlarm" -> tool.setAlarm(
+            args.require("package"),
+            parseClockNumber(args["hour"]) ?: return ToolResult(
+                false,
+                "Jam alarm tidak jelas: \"${args["hour"]}\" — sebutkan jamnya, mis. \"pasang alarm jam 7 pagi\".",
+                verification = VerificationStatus.FAILED,
+                notPossible = true,
+            ),
+            parseClockNumber(args["minute"]) ?: 0,
+            args["message"].orEmpty(),
+        )
+        // (v8.7) Alarm lewat UI aplikasi Jam (bukan intent — MIUI memblokir
+        // intent SET_ALARM): buka Jam -> tombol tambah -> isi jam/menit ->
+        // simpan -> baca-balik daftar alarm. Sama: maxRetries skill ini 0.
+        "setAlarmUi" -> tool.setAlarmUi(
             args.require("package"),
             parseClockNumber(args["hour"]) ?: return ToolResult(
                 false,
@@ -711,6 +735,25 @@ class SkillRunner(private val remoteGateway: RemoteGateway? = null) {
             "calendarList", "calendarCreate",
             "driveSearch", "docsRead",
             "browserNavigate",
+            // (v9.2.4) fetch_page: network tool, no screen needed — see the
+            // comment above; it joins KNOWN_TOOLS automatically below.
+            "fetch_page",
+        )
+
+        /**
+         * (v9.0) Every tool name the deterministic runner can dispatch, in
+         * one place: the screen tools from [callTool] + [GOOGLE_API_TOOLS].
+         * The skill validator ([SkillValidator]) and the skill builder prompt
+         * ([SkillBuilder]) read this set so a new skill can only name tools
+         * that really exist — a typo'd tool is rejected at validation time,
+         * never at runtime. Must stay in sync with the dispatch names in
+         * [callTool] (same rule as GOOGLE_API_TOOLS above).
+         */
+        val KNOWN_TOOLS: Set<String> = GOOGLE_API_TOOLS + setOf(
+            "launchApp", "tapText", "type", "submit", "readScreen",
+            "findText", "extract", "scroll", "swipe", "back", "home",
+            "wait", "waitForText", "setAlarm", "setAlarmUi",
+            "readFileScoped", "writeFileScoped", "runCommand",
         )
     }
 }

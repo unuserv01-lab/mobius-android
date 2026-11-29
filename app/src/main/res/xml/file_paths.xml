@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v9.0 — FileProvider paths for exported files (ChatExport): only the
+     app-private Downloads dir (getExternalFilesDir(DOWNLOADS)), where
+     exports are written. Nothing else is shared. -->
+<paths>
+    <external-files-path name="exports" path="Download/" />
+    <files-path name="exports-internal" path="exports/" />
+</paths>

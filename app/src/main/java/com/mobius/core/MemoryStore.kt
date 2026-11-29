@@ -4,21 +4,32 @@ import android.content.Context
 import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
+import androidx.room.Embedded
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.Update
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.mobius.MobiusApp
 import com.mobius.notification.NotificationCache
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import java.util.UUID
 
 /** Allowed memory types (spec section 8). */
 object MemoryType {
@@ -102,19 +113,61 @@ data class ProgressEntry(
 )
 
 /**
- * One chat message (v6 Memory V2, CHAT_HISTORY flag): a "user" or "assistant" turn from
- * Home / bubble. Retention follows Tuan's rule — a row expires ONLY via the memory TTL
- * setting (1h/24h/7d, `permissions.memoryTtlSeconds`); nothing deletes chat history
- * before its expiry. Expired rows are removed by [MemoryStore.purgeExpired].
+ * One chat session (v9 chat persistence): a conversation of its own, so parallel
+ * chats never mix into one global timeline. `title` starts empty and is filled
+ * from the first user message (see [MemoryStore.addChatMessage]); the UI shows
+ * "Percakapan <tanggal>" while it is empty. `updatedAt` moves on every message,
+ * so the newest session sorts first.
  */
-@Entity(tableName = "chat_message")
+@Entity(tableName = "chat_session")
+data class ChatSession(
+    @PrimaryKey val id: String,
+    val title: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+/**
+ * One chat message (v6 Memory V2, CHAT_HISTORY flag; v9 sessions): a "user" or
+ * "assistant" turn from Home / bubble, belonging to exactly one [ChatSession].
+ *
+ * KEPUTUSAN RETENSI (v9, audit ChatGPT v7.9–v8.1 keluhan no. 3): retensi chat
+ * DIPISAH dari TTL memori. Chat TIDAK PERNAH kedaluwarsa — tidak ada lagi
+ * penghapusan chat berdasarkan `expiresAt` / TTL 1 jam / 24 jam / 7 hari.
+ * Kolom `expiresAt` dipertahankan HANYA untuk kompatibilitas skema (baris lama
+ * sudah memilikinya); nilainya ditulis [Long.MAX_VALUE] ("tanpa kedaluwarsa")
+ * dan tidak ada query yang menghapus chat_message karenanya. Chat hilang
+ * hanya bila pengguna menghapus sesinya sendiri ([MemoryStore.deleteSession])
+ * atau menghapus semua data ([MemoryStore.clearAll]).
+ */
+@Entity(
+    tableName = "chat_message",
+    indices = [Index(value = ["sessionId"])],
+)
 data class ChatMessage(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     /** "user" or "assistant". */
     val role: String,
     val text: String,
+    /** Owning session (non-null since MIGRATION_4_5; "" only before migration). */
+    @ColumnInfo(defaultValue = "''")
+    val sessionId: String = "",
+    /** Id of the turn this message belongs to (parallel turns stay apart). */
+    val turnId: String? = null,
+    /** Id of the task that produced this message, if any. */
+    val taskId: String? = null,
     val createdAt: Long,
+    /**
+     * Legacy TTL column, kept for schema compatibility only. Always
+     * [Long.MAX_VALUE] since v9 — chat never expires (see class doc).
+     */
     val expiresAt: Long,
+)
+
+/** One session with its message count, for the history list. */
+data class SessionSummary(
+    @Embedded val session: ChatSession,
+    @ColumnInfo(name = "messageCount") val messageCount: Int,
 )
 
 /**
@@ -203,15 +256,50 @@ interface MemoryDao {
     @Query("DELETE FROM progress")
     suspend fun clearProgress()
 
-    // ----- v6 Memory V2: chat history (TTL expiry, same setting as memory) -----
+    // ----- v9: chat sessions (one timeline per session, no TTL expiry) -----
+    @Insert
+    suspend fun insertSession(session: ChatSession)
+
+    @Query("SELECT * FROM chat_session ORDER BY updatedAt DESC, id ASC")
+    fun observeSessions(): Flow<List<ChatSession>>
+
+    @Query(
+        "SELECT s.*, (SELECT COUNT(*) FROM chat_message m WHERE m.sessionId = s.id) " +
+            "AS messageCount FROM chat_session s ORDER BY s.updatedAt DESC, s.id ASC"
+    )
+    fun observeSessionSummaries(): Flow<List<SessionSummary>>
+
+    @Query("SELECT * FROM chat_session WHERE id = :id")
+    suspend fun sessionById(id: String): ChatSession?
+
+    @Query("SELECT * FROM chat_session ORDER BY updatedAt DESC, id ASC LIMIT 1")
+    suspend fun latestSession(): ChatSession?
+
+    @Update
+    suspend fun updateSession(session: ChatSession)
+
+    @Query("UPDATE chat_session SET updatedAt = :now WHERE id = :id")
+    suspend fun touchSession(id: String, now: Long)
+
+    @Query("DELETE FROM chat_session WHERE id = :id")
+    suspend fun deleteSession(id: String)
+
+    @Query("DELETE FROM chat_session")
+    suspend fun clearSessions()
+
+    // ----- v6 Memory V2: chat history (v9: per-session, NEVER TTL-purged) -----
     @Insert
     suspend fun insertChat(entry: ChatMessage): Long
 
-    @Query("SELECT * FROM chat_message ORDER BY createdAt ASC")
-    fun observeChatMessages(): Flow<List<ChatMessage>>
+    /** Messages of one session, oldest first (createdAt ASC, id ASC). */
+    @Query(
+        "SELECT * FROM chat_message WHERE sessionId = :sessionId " +
+            "ORDER BY createdAt ASC, id ASC"
+    )
+    fun observeChatMessagesInSession(sessionId: String): Flow<List<ChatMessage>>
 
-    @Query("DELETE FROM chat_message WHERE expiresAt <= :now")
-    suspend fun purgeChat(now: Long): Int
+    @Query("DELETE FROM chat_message WHERE sessionId = :sessionId")
+    suspend fun deleteSessionMessages(sessionId: String)
 
     @Query("DELETE FROM chat_message")
     suspend fun clearChat()
@@ -300,13 +388,60 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
     }
 }
 
+/**
+ * v9 (4 → 5, chat persistence redesign): new `chat_session` table + new
+ * `sessionId` / `turnId` / `taskId` columns on `chat_message`.
+ *
+ * TIDAK ADA DATA YANG HILANG: tabel `chat_message` TIDAK PERNAH di-DROP dan
+ * tidak ada baris yang dihapus. Semua chat lama masuk ke SATU sesi legacy
+ * ("Percakapan lama", id "legacy", dibuat dari createdAt tertua) — bila
+ * tabel kosong, tidak ada sesi legacy yang dibuat. `sessionId` adalah
+ * NOT NULL, jadi SQLite menuntut DEFAULT pada ALTER; '' hanya placeholder
+ * sementara dan setiap baris langsung di-backfill ke "legacy" di bawah,
+ * sementara entitas mendeklarasikan DEFAULT '' yang sama agar pemeriksaan
+ * skema Room cocok antara DB hasil migrasi dan instalasi baru.
+ */
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `chat_session` (" +
+                "`id` TEXT NOT NULL, `title` TEXT NOT NULL, " +
+                "`createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`id`))"
+        )
+        db.execSQL("ALTER TABLE `chat_message` ADD COLUMN `sessionId` TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE `chat_message` ADD COLUMN `turnId` TEXT")
+        db.execSQL("ALTER TABLE `chat_message` ADD COLUMN `taskId` TEXT")
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_chat_message_sessionId` " +
+                "ON `chat_message` (`sessionId`)"
+        )
+        // Backfill: every pre-session message belongs to the legacy session.
+        val cursor = db.query(
+            "SELECT COUNT(*), MIN(createdAt), MAX(createdAt) FROM chat_message"
+        )
+        cursor.use {
+            if (it.moveToFirst() && it.getLong(0) > 0) {
+                val oldest = it.getLong(1)
+                val newest = it.getLong(2)
+                db.execSQL(
+                    "INSERT INTO chat_session (id, title, createdAt, updatedAt) " +
+                        "VALUES (?, ?, ?, ?)",
+                    arrayOf<Any>("legacy", "Percakapan lama", oldest, newest),
+                )
+                db.execSQL("UPDATE chat_message SET sessionId = 'legacy'")
+            }
+        }
+    }
+}
+
 @Database(
     entities = [
         MemoryEntry::class, RoutingLogEntry::class, TaskTrailEntry::class,
-        PreferenceEntry::class, ProgressEntry::class, ChatMessage::class,
+        PreferenceEntry::class, ProgressEntry::class, ChatSession::class, ChatMessage::class,
         SkillMetaEntry::class,
     ],
-    version = 4, exportSchema = false,
+    version = 5, exportSchema = false,
 )
 abstract class MobiusDatabase : RoomDatabase() {
     abstract fun dao(): MemoryDao
@@ -328,22 +463,26 @@ abstract class MobiusDatabase : RoomDatabase() {
 class MemoryStore(context: Context, featureFlags: FeatureFlags? = null) : SkillMetaStore {
     private val appContext = context.applicationContext
     private val flags: FeatureFlags = featureFlags ?: FeatureFlags(appContext)
-    // Own PermissionManager wrapper over the same "mobius_prefs" DataStore, only to read
-    // the memory TTL setting for chat expiry. MobiusApp's instance is untouched.
-    private val permissions: PermissionManager by lazy { PermissionManager(appContext) }
 
     private val dao: MemoryDao = Room.databaseBuilder(
         appContext, MobiusDatabase::class.java, "mobius.db"
-    ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().dao()
+    ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build().dao()
+
+    // v9 — the active chat session. Writers resolve it via [activeSessionId]
+    // (creating one when none exists); readers (Home, bubble, history)
+    // collect [observeChatMessages], which switches session when this flow
+    // changes. Loaded in the background at startup so a fresh launch shows
+    // the latest session without waiting for a write.
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeSessionIdFlow = MutableStateFlow<String?>(null)
+
+    init {
+        ioScope.launch { runCatching { activeSessionId() } }
+    }
 
     /** Flag read that fails open to the flag's default (ON). */
     private suspend fun isFlagEnabled(flag: FeatureFlag): Boolean =
         runCatching { flags.isEnabled(flag).first() }.getOrDefault(true)
-
-    /** Current memory TTL setting (1h/24h/7d); falls back to the app default on read failure. */
-    private suspend fun currentMemoryTtlSeconds(): Long =
-        runCatching { permissions.memoryTtlSeconds.first() }
-            .getOrDefault(AppConfig.DEFAULT_TTL_SECONDS)
 
     fun observeMemory(): Flow<List<MemoryEntry>> = dao.observeMemory()
     fun observeRoutingLog(): Flow<List<RoutingLogEntry>> = dao.observeLog()
@@ -415,25 +554,121 @@ class MemoryStore(context: Context, featureFlags: FeatureFlags? = null) : SkillM
 
     fun observeProgress(taskId: String): Flow<List<ProgressEntry>> = dao.observeProgress(taskId)
 
-    // ----- v6 Memory V2: chat history -----
+    // ----- v9: chat sessions + history (chat never expires; see [ChatMessage]) -----
     /**
-     * Stores one chat turn. `expiresAt = createdAt + current memory TTL`, so the row lives
-     * exactly as long as the TTL chosen in Settings — never deleted before its expiry.
-     * No-op (nothing stored) when the CHAT_HISTORY flag is OFF.
+     * Id of the active session: the one in memory, else the newest session,
+     * else a freshly created one. Old callers that never mention a session
+     * keep working — they read/write the active session.
      */
-    suspend fun addChatMessage(role: String, text: String) {
-        if (!isFlagEnabled(FeatureFlag.CHAT_HISTORY)) return
-        val now = System.currentTimeMillis()
-        val ttl = currentMemoryTtlSeconds()
-        dao.insertChat(
-            ChatMessage(role = role, text = text, createdAt = now, expiresAt = now + ttl * 1000)
-        )
+    suspend fun activeSessionId(): String {
+        activeSessionIdFlow.value?.let { id ->
+            if (dao.sessionById(id) != null) return id
+        }
+        val latest = dao.latestSession()
+        if (latest != null) {
+            activeSessionIdFlow.value = latest.id
+            return latest.id
+        }
+        return newChatSession()
     }
 
-    fun observeChatMessages(): Flow<List<ChatMessage>> = dao.observeChatMessages()
+    /** Id of the active session as a flow (null until the first load finishes). */
+    fun observeActiveSessionId(): Flow<String?> = activeSessionIdFlow
 
-    /** Deletes all chat rows (v8 drawer "Percakapan baru" + ChatHistoryScreen). */
-    suspend fun clearChat() = dao.clearChat()
+    /**
+     * Creates a NEW session and makes it active. NEVER deletes anything —
+     * this is what "Percakapan baru" must call instead of [clearChat].
+     */
+    suspend fun newChatSession(): String {
+        val now = System.currentTimeMillis()
+        val session = ChatSession(
+            id = UUID.randomUUID().toString(), title = "", createdAt = now, updatedAt = now,
+        )
+        dao.insertSession(session)
+        activeSessionIdFlow.value = session.id
+        return session.id
+    }
+
+    /** Makes an existing session the active one (opening it from History). */
+    suspend fun openSession(sessionId: String): Boolean {
+        if (dao.sessionById(sessionId) == null) return false
+        activeSessionIdFlow.value = sessionId
+        return true
+    }
+
+    /**
+     * Deletes ONE session and only its messages. If it was the active
+     * session, the newest remaining session becomes active (or none).
+     */
+    suspend fun deleteSession(sessionId: String) {
+        dao.deleteSessionMessages(sessionId)
+        dao.deleteSession(sessionId)
+        if (activeSessionIdFlow.value == sessionId) {
+            activeSessionIdFlow.value = dao.latestSession()?.id
+        }
+    }
+
+    /** All sessions, newest first (updatedAt DESC). */
+    fun observeSessions(): Flow<List<ChatSession>> = dao.observeSessions()
+
+    /** All sessions with message counts, newest first — the History list. */
+    fun observeSessionSummaries(): Flow<List<SessionSummary>> = dao.observeSessionSummaries()
+
+    /**
+     * Stores one chat turn in the ACTIVE session (see [activeSessionId]).
+     * `expiresAt` is [Long.MAX_VALUE]: chat never expires — the memory TTL
+     * setting no longer applies to chat. The first user message titles an
+     * untitled session (first 40 chars); the legacy session already has a
+     * title and is never retitled here. No-op when CHAT_HISTORY is OFF.
+     */
+    suspend fun addChatMessage(
+        role: String,
+        text: String,
+        turnId: String? = null,
+        taskId: String? = null,
+    ) {
+        if (!isFlagEnabled(FeatureFlag.CHAT_HISTORY)) return
+        val sessionId = activeSessionId()
+        val now = System.currentTimeMillis()
+        dao.insertChat(
+            ChatMessage(
+                role = role, text = text, sessionId = sessionId,
+                turnId = turnId, taskId = taskId,
+                createdAt = now, expiresAt = Long.MAX_VALUE,
+            )
+        )
+        val session = dao.sessionById(sessionId)
+        if (session != null && session.title.isEmpty() && role == "user") {
+            dao.updateSession(session.copy(title = text.take(40), updatedAt = now))
+        } else {
+            dao.touchSession(sessionId, now)
+        }
+    }
+
+    /**
+     * Messages of the ACTIVE session, oldest first — the signature old
+     * callers (Home, bubble, history) already use. Switches session when
+     * the user opens another one or starts a new chat.
+     */
+    fun observeChatMessages(): Flow<List<ChatMessage>> =
+        activeSessionIdFlow.flatMapLatest { id ->
+            if (id == null) flowOf(emptyList()) else dao.observeChatMessagesInSession(id)
+        }
+
+    /** Messages of one specific session, oldest first (History detail). */
+    fun observeChatMessages(sessionId: String): Flow<List<ChatMessage>> =
+        dao.observeChatMessagesInSession(sessionId)
+
+    /**
+     * Deletes ALL chat rows AND all sessions. Full user-initiated wipe only
+     * (Settings → [clearAll]). NEVER called by "Percakapan baru" — that
+     * creates a session via [newChatSession] instead.
+     */
+    suspend fun clearChat() {
+        dao.clearChat()
+        dao.clearSessions()
+        activeSessionIdFlow.value = null
+    }
 
     suspend fun remember(type: String, content: String, source: String, ttlSeconds: Long): Long {
         val now = System.currentTimeMillis()
@@ -512,13 +747,15 @@ class MemoryStore(context: Context, featureFlags: FeatureFlags? = null) : SkillM
     suspend fun delete(id: Long) = dao.deleteMemory(id)
 
     /**
-     * Deletes expired memory + routing-log + trail + CHAT rows. Returns how many rows
-     * were removed. Preferences and progress have no expiry and are never purged here —
-     * they disappear only via [clearAll] (user-initiated wipe in Settings).
+     * Deletes expired memory + routing-log + trail rows. Returns how many rows
+     * were removed. Chat is NEVER purged here (v9: chat has no TTL expiry —
+     * see [ChatMessage]). Preferences and progress have no expiry and are
+     * never purged here either — they disappear only via [clearAll]
+     * (user-initiated wipe in Settings).
      */
     suspend fun purgeExpired(): Int {
         val now = System.currentTimeMillis()
-        return dao.purgeMemory(now) + dao.purgeLog(now) + dao.purgeTrail(now) + dao.purgeChat(now)
+        return dao.purgeMemory(now) + dao.purgeLog(now) + dao.purgeTrail(now)
     }
 
     suspend fun clearAll() {
@@ -526,8 +763,10 @@ class MemoryStore(context: Context, featureFlags: FeatureFlags? = null) : SkillM
         dao.clearLog()
         dao.clearTrail()
         dao.clearChat()
+        dao.clearSessions()
         dao.clearProgress()
         dao.clearPreferences()
+        activeSessionIdFlow.value = null
     }
 }
 

@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.provider.AlarmClock
+import android.view.accessibility.AccessibilityNodeInfo
 import com.mobius.accessibility.ActionExecutor
 import com.mobius.accessibility.ScreenReader
 import kotlinx.coroutines.delay
@@ -44,6 +45,20 @@ data class ToolResult(
     val evidence: String? = null,
     val notPossible: Boolean = false,
 )
+
+/**
+ * v8.7 — time strings as they appear in a Clock app's alarm list, for
+ * read-back verification of BOTH alarm tools ([Tool.setAlarm] and
+ * [Tool.setAlarmUi]). Pure Kotlin, unit-tested (AlarmTimeTest).
+ */
+object AlarmTimeCandidates {
+    /** "07:00" + "7:00" (24h + 12h, no AM/PM — the list shows one of them). */
+    fun forTime(hour: Int, minute: Int): List<String> {
+        val time24 = "%02d:%02d".format(hour, minute)
+        val time12 = "%d:%02d".format(if (hour % 12 == 0) 12 else hour % 12, minute)
+        return listOf(time24, time12).distinct()
+    }
+}
 
 interface Tool {
     /** Opens an app through its launcher intent. */
@@ -107,6 +122,20 @@ interface Tool {
     // install — see AndroidManifest.xml, v8.1). The Clock app must be allowed
     // in the app registry (com.android.deskclock is a KnownApps default-ON).
     suspend fun setAlarm(packageName: String, hour: Int, minute: Int, message: String): ToolResult
+
+    // --- v8.7 alarm skill (Layer 1, closed primitive) ---
+    // Same goal as [setAlarm], but drives the SYSTEM Clock app's OWN UI
+    // instead of the AlarmClock intent: open the Clock app -> tap the
+    // add-alarm control -> fill the hour/minute fields in the time picker
+    // -> tap Save -> READ BACK the alarm list. The intent path is blocked
+    // on Tuan's MIUI (SET_ALARM appears not to take effect there), and the
+    // UI path is what the OS actually shows the user — so this is the flow
+    // the alarm skill uses now. Same honesty contract as setAlarm: only a
+    // read-back hit is VERIFIED; the words "berhasil" never appear without
+    // it. Never retried (the skill sets maxRetries=0): a retry could create
+    // a duplicate alarm. The [message] label is accepted but NOT set through
+    // the UI (the label field varies by OEM); only the time is verified.
+    suspend fun setAlarmUi(packageName: String, hour: Int, minute: Int, message: String): ToolResult
 
     // --- v6 CodeAgent (Layer 1, closed primitives — see ScopedFileStore / CommandRunner) ---
     // All three are gated by the CODE_AGENT feature flag AND by ActionGate; when the flag
@@ -230,18 +259,36 @@ class AccessibilityTools(
         ToolResult(false, e.message ?: e.javaClass.simpleName, verification = VerificationStatus.FAILED)
     }
 
+    /**
+     * (v7.9-repair) Enriched observation. The old version collected up to
+     * [limit] texts and then threw almost all of them away in the message —
+     * only the first 10 texts, capped at 500 chars — so the planning loop
+     * only ever saw a fragment of a screen. Now the
+     * message is the relevance-compressed snapshot ([ScreenReader.snapshotText]:
+     * editable/clickable + visible text first, identical texts deduplicated,
+     * 4000-char budget, header states total / shown / truncated counts), so
+     * the AI sees far more than 10 relevant elements and knows what was cut.
+     * Nothing raw is sent: only the compressed lines reach the model.
+     * Data keeps the readScreen shape (data["count"], data["<i>"]) — but
+     * count is now the SHOWN (deduped) lines, with totalNodes / truncated /
+     * deduplicated alongside, so a later step's $storeAs.0 still works and
+     * nothing collected is silently lost.
+     */
     override suspend fun readScreen(packageName: String, limit: Int): ToolResult = try {
-        val texts = reader.readScreen(packageName, limit)
+        val compressed = reader.snapshotText(packageName, nodeLimit = limit.coerceIn(1, 500))
         val data = LinkedHashMap<String, String>()
-        data["count"] = texts.size.toString()
-        texts.forEachIndexed { i, t -> data[i.toString()] = t }
+        data["count"] = compressed.shownNodes.toString()
+        data["totalNodes"] = compressed.totalNodes.toString()
+        data["truncated"] = compressed.truncatedNodes.toString()
+        data["deduplicated"] = compressed.deduplicatedNodes.toString()
+        compressed.lines.forEachIndexed { i, t -> data[i.toString()] = t }
         ToolResult(
-            success = texts.isNotEmpty(),
-            message = if (texts.isEmpty()) "No text found on screen for $packageName."
-                else texts.take(10).joinToString(" | ").take(500),
+            success = compressed.shownNodes > 0,
+            message = if (compressed.shownNodes == 0) "No text found on screen for $packageName."
+                else compressed.text,
             data = data,
             // Read-only: the observation IS the evidence.
-            verification = if (texts.isNotEmpty()) VerificationStatus.VERIFIED else VerificationStatus.FAILED,
+            verification = if (compressed.shownNodes > 0) VerificationStatus.VERIFIED else VerificationStatus.FAILED,
         )
     } catch (e: Exception) {
         ToolResult(false, e.message ?: e.javaClass.simpleName, verification = VerificationStatus.FAILED)
@@ -499,11 +546,11 @@ class AccessibilityTools(
         try {
             ctx.startActivity(setIntent)
         } catch (e: SecurityException) {
-            // Izin SET_ALARM (normal permission, manifest v8.1) belum aktif —
-            // terjadi bila APK lama di-update tanpa reinstall penuh.
+            // Izin SET_ALARM (normal permission) belum aktif — arahkan
+            // pengguna ke Pengaturan, bukan install ulang (v8.3).
             return ToolResult(
                 false,
-                "Tidak bisa memasang alarm: izin SET_ALARM belum aktif — install ulang APK v8.1.",
+                "Tidak bisa memasang alarm: izin SET_ALARM belum aktif. Buka Pengaturan > Aplikasi > MOBIUS > Izin dan aktifkan, lalu coba lagi.",
                 verification = VerificationStatus.FAILED,
                 notPossible = true,
             )
@@ -519,8 +566,7 @@ class AccessibilityTools(
         }
         // --- Read-back: buka daftar alarm, cari jamnya sebagai teks. ---
         val time24 = "%02d:%02d".format(hour, minute)
-        val time12 = "%d:%02d".format(if (hour % 12 == 0) 12 else hour % 12, minute)
-        val candidates = listOf(time24, time12)
+        val candidates = AlarmTimeCandidates.forTime(hour, minute)
         try {
             val showIntent = Intent(AlarmClock.ACTION_SHOW_ALARMS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -563,6 +609,180 @@ class AccessibilityTools(
                 verification = VerificationStatus.UNVERIFIED,
             )
         }
+    }
+
+    // --- v8.7 alarm skill (UI-driven) ---
+    //
+    // Flow (Tuan's full-takeover demo: "aku mau tidur, sebelum nutup hp
+    // akses alarm, set jam x"): (1) validate the time; (2) registry check
+    // for the Clock app; (3) launch the Clock app (verified foreground);
+    // (4) tap the add-alarm control; (5) fill the hour/minute fields in the
+    // time picker; (6) tap Save; (7) VERIFY by reading the alarm list —
+    // the time must be visible as text. Every step that cannot be done
+    // fails HONESTLY with "atur manual di aplikasi Jam" (never a fake
+    // success, never a silent retry — the skill sets maxRetries=0).
+    //
+    // Approval: the skill run is gated by the plan card (confirmPlan shows
+    // the resolved step — "setAlarmUi 07:00" — before anything runs), the
+    // same gate as every other skill. No second per-step prompt: the plan
+    // card IS the approval card Tuan sees in the demo.
+    //
+    // Honest limits (no device to prove against yet): the add-alarm control
+    // and the time-picker fields are matched by label / view-id / position,
+    // which vary by OEM (AOSP DeskClock vs MIUI Clock). If the picker on
+    // this phone is a scroll-wheel without editable fields, step (5) fails
+    // honestly instead of guessing swipes. The read-back is the same
+    // screen-text check as setAlarm (Android has no public API to read the
+    // alarm list), so an alarm the Clock app hides from accessibility stays
+    // UNVERIFIED even when it is really set.
+    override suspend fun setAlarmUi(packageName: String, hour: Int, minute: Int, message: String): ToolResult {
+        if (hour !in 0..23 || minute !in 0..59) {
+            return ToolResult(
+                false,
+                "Jam tidak valid: $hour:$minute (jam 0–23, menit 0–59).",
+                verification = VerificationStatus.FAILED,
+                notPossible = true,
+            )
+        }
+        val ctx = service.applicationContext
+        val allowed = runCatching { AppRegistry(ctx).isAllowed(packageName) }.getOrDefault(false)
+        if (!allowed) {
+            return ToolResult(
+                false,
+                "Aplikasi Jam ($packageName) belum diizinkan — aktifkan di Settings > Aplikasi yang diizinkan.",
+                verification = VerificationStatus.FAILED,
+                notPossible = true,
+            )
+        }
+        val time24 = "%02d:%02d".format(hour, minute)
+        // 3. Open the Clock app (verified foreground — v7.8).
+        if (!executor.launchApp(packageName)) {
+            return ToolResult(
+                false,
+                "Tidak bisa membuka aplikasi Jam ($packageName).",
+                verification = VerificationStatus.FAILED,
+            )
+        }
+        Verification.waitForStableScreen(reader, packageName, 3_000)
+        // 4. Tap the add-alarm control (FAB / "Add alarm" / "Tambah alarm" / "+").
+        if (!tapAddAlarm(packageName)) {
+            return ToolResult(
+                false,
+                "Tidak bisa menemukan tombol tambah alarm di aplikasi Jam — atur manual di aplikasi Jam.",
+                verification = VerificationStatus.FAILED,
+            )
+        }
+        Verification.waitForStableScreen(reader, packageName, 3_000)
+        // 5. Fill hour + minute in the time picker (two editable fields).
+        // Re-find before the second field: the first setText can stale the nodes.
+        val hourField = findTimeField(packageName, isHour = true)
+            ?: return ToolResult(
+                false,
+                "Pemilih waktu di aplikasi Jam tidak bisa diisi lewat layar ini (tidak ada kolom jam) — atur manual di aplikasi Jam.",
+                verification = VerificationStatus.FAILED,
+            )
+        if (!executor.setText(hourField, hour.toString())) {
+            return ToolResult(
+                false,
+                "Kolom jam tidak menerima angka — atur manual di aplikasi Jam.",
+                verification = VerificationStatus.FAILED,
+            )
+        }
+        val minuteField = findTimeField(packageName, isHour = false)
+            ?: return ToolResult(
+                false,
+                "Pemilih waktu di aplikasi Jam tidak bisa diisi lewat layar ini (tidak ada kolom menit) — atur manual di aplikasi Jam.",
+                verification = VerificationStatus.FAILED,
+            )
+        if (!executor.setText(minuteField, "%02d".format(minute))) {
+            return ToolResult(
+                false,
+                "Kolom menit tidak menerima angka — atur manual di aplikasi Jam.",
+                verification = VerificationStatus.FAILED,
+            )
+        }
+        // 6. Save (OK / Save / Simpan / Selesai / Done).
+        val saved = SAVE_LABELS.firstOrNull { label ->
+            executor.tapByText(packageName, label, exact = true)
+        }
+        if (saved == null) {
+            return ToolResult(
+                false,
+                "Tidak bisa menemukan tombol simpan di pemilih waktu — alarm belum dipasang, cek aplikasi Jam.",
+                verification = VerificationStatus.FAILED,
+            )
+        }
+        // 7. Read-back: the time must be visible in the alarm list.
+        Verification.waitForStableScreen(reader, packageName, 3_000)
+        val foregroundPkg = reader.currentPackage() ?: packageName
+        val texts = ScreenSnapshot.take(reader, foregroundPkg).texts
+        val candidates = AlarmTimeCandidates.forTime(hour, minute)
+        val hit = candidates.firstOrNull { want -> texts.any { it.contains(want) } }
+        val data = mapOf(
+            "hour" to hour.toString(),
+            "minute" to minute.toString(),
+            "label" to message.trim(),
+            "time" to time24,
+        )
+        return if (hit != null) {
+            ToolResult(
+                true,
+                "Alarm $time24 sudah terpasang (terverifikasi di daftar alarm).",
+                data,
+                verification = VerificationStatus.VERIFIED,
+                evidence = "\"$hit\" terlihat di daftar alarm",
+            )
+        } else {
+            ToolResult(
+                true,
+                "Alarm $time24 sudah diproses lewat aplikasi Jam, tapi $time24 tidak terlihat di daftar alarm — belum terverifikasi, cek aplikasi Jam.",
+                data,
+                verification = VerificationStatus.UNVERIFIED,
+            )
+        }
+    }
+
+    /**
+     * Finds the add-alarm control on the Clock app's alarm list: first by
+     * label (text or content description, contains-match), then by view id
+     * (FAB: ".../add..." / ".../fab..."), then a lone "+" button. Returns
+     * false when none of them exists on screen — the caller fails honestly.
+     */
+    private fun tapAddAlarm(pkg: String): Boolean {
+        for (label in ADD_ALARM_LABELS) {
+            if (executor.tapByText(pkg, label, exact = false)) return true
+        }
+        val byId = reader.find(pkg) { node ->
+            val id = node.viewIdResourceName?.lowercase().orEmpty()
+            node.isClickable && ("add" in id || "fab" in id)
+        }
+        if (byId != null && executor.click(byId)) return true
+        return executor.tapByText(pkg, "+", exact = true)
+    }
+
+    /**
+     * One of the time-picker's editable fields. Hour/minute are matched by
+     * view id first ("...hour..." / "...minute..."); otherwise the first
+     * (hour) / second (minute) editable on screen. Null when fewer than the
+     * needed fields exist — a wheel picker without editable fields.
+     */
+    private fun findTimeField(pkg: String, isHour: Boolean): AccessibilityNodeInfo? {
+        val editables = reader.findAll(pkg, { it.isEditable }, limit = 10)
+        if (editables.isEmpty()) return null
+        val keyword = if (isHour) "hour" else "minute"
+        val byId = editables.firstOrNull {
+            it.viewIdResourceName?.contains(keyword, ignoreCase = true) == true
+        }
+        if (byId != null) return byId
+        return if (isHour) editables[0] else editables.getOrNull(1)
+    }
+
+    private companion object {
+        /** Add-alarm labels, most specific first (contains-match, EN + ID). */
+        val ADD_ALARM_LABELS = listOf("Add alarm", "Tambah alarm", "Add", "Tambah")
+
+        /** Save-button labels on the time picker (exact match, EN + ID). */
+        val SAVE_LABELS = listOf("OK", "Save", "Simpan", "Selesai", "Done", "Setel")
     }
 
     private suspend fun resultOf(
