@@ -2764,3 +2764,916 @@ Sumber: audit ChatGPT 25 Nov 12:20 (6 bug, semua diverifikasi Muse ke source). T
 
 ### Yang belum diuji di perangkat (jujur — VM tidak punya HP)
 - (1) **Auto-scroll sekarang benar-benar scroll atau tidak** (TikTok/Shorts/feed) — ini tes utama Bug 1; bila masih tidak jalan, penyebabnya bukan lagi capability. (2) "buka alarm" — bila app gagal dibuka, agent sekarang HARUS bilang gagal, bukan klaim sukses; bila berhasil, tidak ada perubahan perilaku yang terlihat. (3) Balas WA terakhir tetap jalan (launchApp kini suspend — cek regresi). (4) Capabilities + key OpenRouter tetap seperti v7.7.
+
+### Tes perangkat — 26 Nov 01:42 WIB (Tuan)
+- **(1) Auto-scroll AKTIF** — perbaikan Bug 1 (canPerformGestures) TERBUKTI di perangkat; pertama kali auto-scroll benar-benar jalan. Tes (2)-(4) masih pending.
+- **(2) Alarm GAGAL — false success (26 Nov 01:47 WIB):** Tuan minta "set alarm 06.59 WIB", agent lapor "Alarm berhasil diatur untuk jam 06.59 WIB" tapi alarm TIDAK ter-set. Skill alarm tidak memverifikasi hasil — kelas bug sama seperti Bug 2 launchApp, tapi di jalur skill alarm sendiri (launchApp terverifikasi, isi aksinya tidak). Arah perbaikan: pakai AlarmClock.ACTION_SET_ALARM (intent sistem, Clock terbuka dengan jam terisi + konfirmasi) lalu verifikasi dengan membaca daftar alarm sesudahnya. Tes (3)-(4) masih pending.
+- **Rencana (Tuan):** opsi interval auto-scroll (detik) untuk pengguna, nanti. **Ide Tuan 01:47 — registry aplikasi yang diizinkan:** user daftarkan sendiri app apa saja yang boleh ditarik/dikontrol MOBIUS (allowlist milik user, default-deny); masuk akal, dibahas 01:47, belum dibangun.
+- **Keputusan Tuan 26 Nov 02:10 — fase berikutnya (pasca-v8):** clone (1) semua ekosistem Google (Gmail, Calendar, Docs, Drive) + (2) browser laptop yang konek ke HP bisa diambil alih seperti skill Muse, keamanan SAMA PERSIS (credential card + persetujuan); setelah itu perbaiki ulang UI. Belum dibangun — urutan vs submit hackathon 1 Des diputuskan Tuan.
+
+## v7.9-auth — Google Sign-In OAuth 2.0 + PKCE + token storage terenkripsi (26 Nov 2026)
+
+**Perintah Tuan 26 Nov 02:10:** clone ekosistem Google (Gmail, Calendar, Docs, Drive).
+Workstream ini: AUTH + TOKEN STORAGE saja (builder lain: GoogleApi, UI sign-in,
+skill Gmail/Calendar/Drive/Docs). Tidak ada push GitHub. Tidak ada full Gradle
+build di workstream ini (agen verifikasi yang build setelah semua kode mendarat).
+
+### File
+- BARU `ai/GoogleAuth.kt` — object GoogleAuth: buildAuthIntent(), handleRedirect(uri),
+  getAccessToken(), isSignedIn(), accountEmail(), signOut() + init(context).
+- BARU `ai/GoogleTokenStore.kt` — object GoogleTokenStore: saveTokens/loadTokens/clear
+  + data class StoredTokens + enkripsi Keystore AES-GCM.
+- EDIT `AndroidManifest.xml` — intent-filter deep link com.mobius:/oauth2redirect
+  di MainActivity (saja).
+- EDIT `ui/MainActivity.kt` — GoogleAuth.init(this) + handleAuthRedirect() di
+  onCreate/onNewIntent (saja). Tidak ada dependency Gradle baru (tidak ada
+  play-services-auth / firebase-auth / androidx.browser): HttpURLConnection +
+  org.json, pola yang sama dengan OpenRouterAI.kt.
+
+### Alur
+1. buildAuthIntent(): state + code_verifier acak (43 karakter), code_challenge
+   S256; URL accounts.google.com/o/oauth2/v2/auth, access_type=offline,
+   prompt=consent, 7 scope (gmail.readonly, gmail.send, calendar.readonly,
+   calendar.events, drive.readonly, drive.file, docs.readonly); dibuka lewat
+   browser sistem (Intent.ACTION_VIEW).
+2. Redirect com.mobius:/oauth2redirect?code=...&state=... ditangkap MainActivity
+   -> GoogleAuth.handleRedirect: cek state (CSRF), tukar code di
+   oauth2.googleapis.com/token dengan code_verifier TANPA client_secret, ambil
+   email via gmail/v1/users/me/profile, simpan terenkripsi.
+3. Token: JSON token dienkripsi AES-256-GCM (kunci di Android Keystore, alias
+   mobius_google_tokens, IV acak per enkripsi) -> ciphertext Base64 disimpan di
+   DataStore file "google_auth_prefs" (BUKAN "mobius_prefs": PermissionManager
+   sudah memiliki delegate mobius_prefs; dua instance DataStore pada satu file
+   tidak didukung dan bisa saling menimpa). Token tidak pernah di-log, tidak
+   pernah masuk repo; hanya dikirim sebagai header Authorization: Bearer.
+4. getAccessToken(): refresh otomatis saat access token kedaluwarsa (buffer
+   60 dtk, Mutex anti-balapan); refresh gagal -> token dihapus, null (fail
+   closed). isSignedIn()/accountEmail() sinkron via cache in-memory + satu
+   blocking read bila cache dingin.
+
+### BLOKIR SETUP (Tuan) — CLIENT_ID MASIH KOSONG
+app/google-services.json TIDAK berisi oauth_client sama sekali (kedua array
+oauth_client = []), jadi tidak ada client ID Android yang bisa dibaca. Sebelum
+login pertama Tuan harus: (1) Google Cloud Console -> proyek
+gen-lang-client-0936734513 -> Credentials -> Create OAuth client ID -> Android,
+package com.mobius, SHA-1 C1:2C:18:FE:F2:94:4E:F7:6B:BD:81:E5:BC:2D:51:0A:0E:1D:A4:2A
+(SHA-1 sertifikat signing permanen APK v7.8, dicek dari APK via keytool);
+(2) isi GoogleAuth.CLIENT_ID dengan client ID hasil (…apps.googleusercontent.com)
+dan unduh ulang google-services.json; (3) di OAuth consent screen tambahkan
+ketujuh scope + daftarkan akun Google Tuan sebagai test user selama status
+"Testing" (kalau tidak, Google menolak login dengan access_blocked). Sampai
+CLIENT_ID diisi, buildAuthIntent() melempar IllegalStateException dengan
+instruksi ini, bukan membuka halaman login yang rusak. Client ID adalah
+identifier publik (bukan secret — keamanan datang dari PKCE + redirect URI
+terdaftar + binding package/SHA-1); client_secret TIDAK PERNAH dipakai/dibutuhkan.
+
+### Yang belum dites (jujur — VM tidak punya HP, tidak ada build di workstream ini)
+- Kompilasi belum dijalankan di sini (perintah koordinator: agen verifikasi yang
+  build). Keseimbangan kurung file baru dicek; logika dibaca ulang, belum
+  terbukti compile.
+- Login pertama harus Tuan lakukan di HP setelah CLIENT_ID diisi. Layar consent
+  OAuth kemungkinan menampilkan peringatan "app belum diverifikasi" (aplikasi
+  belum melewati verifikasi Google) — Tuan tap "Advanced" -> "Go to MOBIUS
+  (unsafe)" untuk lanjut selama status Testing.
+- Redirect browser -> app belum terbukti di perangkat (pola AppAuth standar,
+  tapi perilaku Chrome/MIUI bisa berbeda); bila redirect membuka MainActivity
+  kedua di atas browser, itu kosmetik (back kembali ke instance sebelumnya).
+- Bila proses app dibunuh saat browser di depan, verifier/state dibaca ulang
+  dari DataStore (sudah ditangani), tapi belum terbukti di perangkat.
+- Entry point selain MainActivity (mis. BubbleService setelah reboot) harus
+  memanggil GoogleAuth.init(context) dulu; bila lupa, getAccessToken() -> null
+  dan isSignedIn() -> false (fail closed, bukan crash).
+
+## v7.9-api — Google API client + skills Gmail/Calendar/Drive/Docs (26 Nov 2026)
+
+Owner: builder Google API + Skills. File: `ai/GoogleApi.kt` (BARU), 6 skill JSON
+`assets/skills/google_*.json` (BARU), `core/ActionGate.kt` + `core/SkillRunner.kt`
+(edit). TIDAK disentuh: `ai/GoogleAuth.kt` (kontrak dipakai apa adanya — sudah
+mendarat dari builder lain, cocok persis), `SkillRegistry.kt` (auto-load semua
+`*.json` di assets/skills, jadi registrasi = menambah file), `PlanningAgent.kt`,
+`BubbleInput.kt`, `ChatHistoryView.kt` (alur persetujuan memakai pola yang sudah
+ada), `Tool.kt`, `Orchestrator.kt`, dan semua file UI/auth lain. Tidak ada push
+GitHub. Tidak ada full Gradle build (aturan paralel v7.9 — agen verifikasi yang
+build); verifikasi di sini: baca ulang penuh + brace balance + validasi JSON.
+
+### GoogleApi (ai/GoogleApi.kt) — pola OpenRouterAI: HttpURLConnection + org.json, tanpa dependency baru
+- `class GoogleApi(tokenProvider: suspend () -> String?)`, token dari
+  `GoogleAuth.getAccessToken()` (refresh bila perlu); token hanya jadi header
+  Bearer, tidak pernah di-log/disimpan. Timeout 30 dtk/request.
+- Method: `searchGmail(query, maxResults=10)`, `readGmail(messageId)`,
+  `sendGmail(to, subject, body)` (MIME text/plain, subjek non-ASCII RFC 2047,
+  mengembalikan id pesan), `listCalendarEvents(timeMin, timeMax)`,
+  `listCalendarDay(day)` ("hari ini"/"besok"/"lusa"/tanggal ISO, zona
+  Asia/Jakarta), `createCalendarEvent(title, start, end, ...)` (waktu fleksibel:
+  RFC 3339, "yyyy-MM-dd HH:mm", "besok 10:00", "jam 10", "10:00"; end kosong =
+  mulai + 1 jam), `searchDrive(query, mimeType?)`, `readDoc(docId)` (paragraf
+  saja, tabel dilewati). Endpoint: gmail.googleapis.com/v1,
+  calendar.googleapis.com/calendar/v3 (primary saja),
+  drive.googleapis.com/drive/v3, docs.googleapis.com/v1.
+- Gagal jujur via `GoogleApiException`: token null = "Belum login Google — buka
+  Settings → Akun Google untuk menghubungkan akunmu."; 401 = "Sesi Google
+  kedaluwarsa — login ulang di Settings → Akun Google."; HTTP lain = status +
+  pesan Google (max 200 karakter). Data class hasil di file yang sama.
+
+### Skills (6 JSON, summarize=true kecuali kirim/buat)
+- `google_gmail_read` ("baca email terbaru", "cari email ..."), `google_gmail_send`
+  ("kirim email ..."), `google_calendar_today` ("jadwal besok/hari ini"),
+  `google_calendar_create` ("buat acara ..."), `google_drive_search` ("cari file
+  X di Drive"), `google_docs_read` ("baca dokumen X": driveSearch filter Doc +
+  docsRead `$files.0`, langkah 2 bersyarat `when: vars.files.0`).
+- SkillRunner dispatch 7 tool Google baru ke GoogleApi (network, tanpa layar);
+  data hasil bentuk readScreen/extract (`data["<i>"]` = id). Param opsional di
+  JSON memakai default `" "` (satu spasi) karena `Skill.parseSkill` membuang
+  default kosong — runner menganggap blank = tidak ada.
+
+### ActionGate — aksi tulis Google WAJIB persetujuan (aturan ke-3, aditif)
+- `GOOGLE_WRITE_TOOLS = {gmailSend, calendarCreate}`: `check()` mengembalikan
+  NEEDS_APPROVAL untuk keduanya walau JSON lupa `risk="irreversible"`. DENIED
+  aplikasi sensitif tetap menang. Langkah baca Google tidak digate.
+- Persetujuan lewat pola yang SUDAH ADA (`TaskHooks.confirmStep` → dialog Home /
+  panel bubble): deskripsi menampilkan isi aksi sebenarnya (penerima+subjek+
+  cuplikan isi, atau judul+waktu+peserta). Batal = skill abort, tercatat di
+  audit trail. Tanpa hook = tolak (fail closed). Tidak ada dialog Compose baru.
+
+### Bug yang ditemukan & diperbaiki saat baca ulang
+- `fetchGmailMetadata` memanggil `request()` (suspend) padahal dirinya bukan
+  suspend — akan gagal kompilasi; sudah ditambah `suspend`.
+
+### Batas & yang belum dites (jujur — butuh HP + build verifikasi)
+- TIDAK ADA build Gradle di tugas ini (aturan paralel); agen verifikasi harus
+  build dan memastikan tidak ada error kompilasi di file v7.9-api.
+- **Paling penting: `GoogleAuth.CLIENT_ID` masih `""` (kosong)** — OAuth client ID
+  Android belum dibuat/diisi (langkah setup builder auth). Sampai itu diisi,
+  login Google tidak mungkin dan SEMUA skill Google menjawab "Belum login
+  Google …" dengan jujur. Itu jawaban benar untuk sekarang, bukan bug.
+- Skill Google jalan lewat `Orchestrator.runSkill`, yang menolak bila
+  `buildTool()` null (aksesibilitas mati) — padahal skill Google tidak menyentuh
+  layar. Di HP Tuan aksesibilitas ON, jadi jalan; tapi bila aksesibilitas mati,
+  skill Google gagal dengan pesan aksesibilitas. Perbaikan butuh edit
+  Orchestrator (bukan file saya): izinkan skill API-only tanpa Tool.
+- Skill Google menahan `screenLock` selama jalan (network call ikut mengunci
+  layar bagi worker lain) — bisa dipangkas nanti, bukan fungsional.
+- Ambiguitas registry (keyword scoring, by design v4): "jadwalkan rapat besok
+  jam 10" bisa menang ke skill baca-jadwal karena skor parsial kata "jadwal"/
+  "besok" menumpuk di banyak trigger. Pengaman: kartu rencana menampilkan nama
+  skill sebelum jalan (Tuan bisa Batal), dan aksi tulis tetap minta persetujuan.
+  Anjuran frasa: "buat acara …" / "tambah jadwal …" untuk membuat acara.
+- Skill kirim/buat butuh LLM untuk mengisi param (3 param wajib kirim, 2 wajib
+  buat); tanpa AI, langkah gagal jujur "missing parameter". Skill baca tetap
+  jalan tanpa AI (heuristic/default).
+- Belum dites di perangkat: semua 6 skill end-to-end (login → baca email,
+  cari email, jadwal besok, cari file, baca dokumen, kirim email + buat acara
+  dengan dialog persetujuan disetujui DAN ditolak), pesan belum-login sebelum
+  CLIENT_ID diisi, dan ringkasan LLM atas hasil skill.
+
+## v7.9-ui — Kartu "Akun Google" di Settings + dialog persetujuan generik (26 Nov 2026 ~02:20 WIB)
+
+**Perintah:** builder Settings UI + Approval Dialog untuk MOBIUS v7.9. Jangan push GitHub. Jangan jalankan full Gradle build (builder lain berbagi project yang sama).
+
+### Yang dibuat
+- **`ui/GoogleAccountSettings.kt` (baru) — `GoogleAccountSection(app)`:** kartu Settings "Akun Google" mengikuti pola `OpenRouterSection` (judul tertiary, status hijau/merah, satu aksi utama, catatan singkat). Menampilkan status login + email dari `GoogleAuth.isSignedIn()` / `accountEmail()`; menjelaskan izin (baca email, kirim email, baca/buat acara kalender, baca Drive/Docs) dan bahwa akun hanya dipakai untuk tugas yang diminta. Tombol "Masuk dengan Google" meluncurkan `GoogleAuth.buildAuthIntent()` (ACTION_VIEW, login di browser). Karena login terjadi di luar aplikasi, state dibaca ulang pada setiap ON_RESUME (`DisposableEffect` + `LifecycleEventObserver`, pola yang sama dengan `rememberPermissionStatus` di `OnboardingScreen.kt`). Tombol "Keluar" selalu membuka dialog konfirmasi dulu; `GoogleAuth.signOut()` (suspend) baru dipanggil setelah konfirmasi, tombol disable selama proses, lalu status di-refresh + catatan "Sudah keluar dari Akun Google." Token/kredensial tidak pernah ditampilkan atau di-log.
+- **`ui/GoogleApprovalDialog.kt` (baru) — `GoogleApprovalDialog(title, details, onConfirm, onCancel, confirmLabel, cancelLabel)`:** dialog generik Material 3 mengikuti dialog aplikasi yang sudah ada (`MainActivity`: kirim/rencana/langkah/lampiran) — `AlertDialog` di tema gelap, tombol konfirmasi `GradientButton`, tombol batal `TextButton` `onSurfaceVariant`; dismiss = batal. Dipakai untuk konfirmasi logout dan tersedia untuk alur persetujuan lain; file ini tidak punya logika keputusan.
+- **`ui/SettingsScreen.kt` (edit 3 baris):** `GoogleAccountSection(app)` didaftarkan setelah `OpenRouterSection(app)`. Tidak ada kartu/tampilan lain yang diubah.
+- **String ID/EN disimpan lokal di `GoogleAccountSettings.kt`** (dipilih via `LanguageManager` yang sama dengan `SettingsScreen`, default Bahasa Indonesia) — `MobiusStrings.kt` sengaja tidak disentuh karena di luar scope tulis eksklusif builder ini; koordinator boleh memindahkannya ke `MobiusStrings.kt` nanti.
+
+### Verifikasi yang dilakukan (tanpa build)
+- Kedua file baru + edit dibaca ulang penuh setelah ditulis; satu import tak terpakai dibersihkan — daftar import akhir dicek satu per satu terhadap pemakaian di badan file.
+- `grep -rniE "api[_-]?key|client_secret|password|bearer |sk-or-|ya29\.|1//..."` pada ketiga file → **tidak ada temuan (exit 1)**. Tidak ada secret/token/kunci di kode ini.
+- `ai/GoogleAuth.kt` belum ada saat penulisan — kode melawan kontrak tertulis (`buildAuthIntent(): Intent`, `isSignedIn(): Boolean`, `accountEmail(): String?`, `suspend fun signOut()`).
+
+### Yang belum diuji di perangkat (jujur — VM tidak punya HP, build tidak dijalankan)
+- Kode ini **belum dikompilasi sama sekali** (full Gradle build dilarang untuk builder ini; agen verifikasi yang akan build setelah semua kode mendarat). Risiko utama: bila `GoogleAuth` asli menyimpang dari kontrak tertulis, kompilasi gagal di file ini.
+- Perilaku di HP belum dites: kartu muncul di Settings; login lewat browser lalu kembali → status berubah ke "Masuk sebagai ..."; logout → dialog muncul, "Batal" tidak mengeluarkan, "Ya, keluar" mengeluarkan; ganti bahasa ID↔EN → teks kartu ikut berubah.
+
+## v7.9-tambahan — interval auto-scroll + registry aplikasi + "buka di laptop" (26 Nov 2026 ~02:47 WIB)
+
+Tiga slice pasca-verifikasi v7.9 (build pertama 0 error, APK sudah di-sign).
+Tidak ada push GitHub. Tidak ada secret baru.
+
+### A. Opsi interval auto-scroll (detik)
+- `bubble/AutoScrollWorker.kt`: kelas baru `AutoScrollSettings` (DataStore
+  sendiri "auto_scroll", key `interval_seconds`); default 30 detik (nilai lama),
+  clamp 5–120 detik di baca dan tulis. `start(intervalMs: Long? = null)` —
+  null = baca setting saat start (di dalam coroutine; gagal baca -> fallback
+  30 detik, loop tetap jalan). Fling 120ms, stop-after-3-failures, rebind-wait
+  2 detik, rebuild tool tiap putaran TIDAK berubah.
+- `ui/SettingsScreen.kt`: seksi "Interval auto-scroll" setelah kartu Akun
+  Google — chip 5/10/15/30/60/120 dtk (pola seksi TTL). Berlaku saat
+  auto-scroll dinyalakan lagi; loop yang sedang jalan mempertahankan
+  intervalnya.
+
+### B. Registry aplikasi yang diizinkan (default-deny)
+- `core/AppRegistry.kt` (BARU): `scanInstalled()` (PackageManager,
+  ACTION_MAIN + CATEGORY_LAUNCHER, hanya yang punya launch intent, dedupe,
+  urut abjad, MOBIUS sendiri dikeluarkan); izin di DataStore sendiri
+  "app_registry" sebagai dua set keputusan eksplisit (allowed/denied
+  overrides). Aturan: DENIED eksplisit -> mati; ALLOWED eksplisit -> hidup;
+  tanpa keputusan -> package KnownApps ON, sisanya OFF (default-deny).
+- Penegakan dua lapis: (1) `core/SkillRunner.kt` — SETELAH `gate.check()`
+  (sensitif menang dulu), langkah `launchApp` dicek registry-nya dan DENIED
+  dengan pesan jujur "Aplikasi X belum diizinkan — aktifkan di Settings >
+  Aplikasi yang diizinkan." (masuk `gateDecisions`/audit trail); (2)
+  `accessibility/ActionExecutor.kt` — `launchApp()` cek registry SEBELUM
+  startActivity, dari semua jalur (skill, planning loop, reply agent);
+  OFF -> false tanpa membuka; gagal baca DataStore -> fail closed + Log.
+- `core/ActionGate.kt`: `checkRegistry()` baru (murni, tanpa Context).
+  Daftar sensitif (bank/fintech) TETAP batas keras dan TIDAK BISA di-override
+  registry — DANA/OVO default ON di registry (ada di KnownApps) tapi gate
+  tetap DENIED. Gate lama (sensitif + Google write + irreversible + CodeAgent)
+  dipertahankan utuh.
+- `ui/AppRegistrySettings.kt` (BARU) + entri di `SettingsScreen.kt`:
+  ikon + nama + package + toggle per baris, tombol "Scan ulang", navigasi
+  state lokal di SettingsScreen (MainActivity tidak disentuh).
+- **Perbaikan koordinator (manifest):** `<queries>` lama hanya mendeklarasikan
+  4 paket, jadi scan registry di Android 11+ tidak akan melihat semua aplikasi
+  launchable. Koordinator menambahkan `<intent>` ACTION_MAIN + CATEGORY_LAUNCHER
+  di `<queries>` (intent query sempit, BUKAN QUERY_ALL_PACKAGES).
+
+### C. Skill "Buka di laptop"
+- `app/src/main/assets/skills/laptop_browser_open.json` (BARU): 1 langkah
+  `browserNavigate`, param `url` wajib, trigger "buka/tampilkan ... di
+  laptop", "di laptop/komputer/pc", "open/show on laptop".
+- `core/SkillRunner.kt`: dispatch `browserNavigate` -> `RemoteGateway`
+  POST /task, text = {"type":"browser_navigate","url":"..."} (kontrak
+  takeover v9 bridge/README.md). Sukses ("Sudah dibuka di laptop") HANYA
+  bila bridge menjawab 202 + taskId. Gagal jujur: tanpa Context untuk baca
+  setting -> flag gateway OFF -> token kosong -> bridge tidak terjangkau /
+  token ditolak. browser_navigate adalah aksi baca (tanpa persetujuan,
+  sesuai kontrak); tidak ada login/kredensial baru — token bridge tetap
+  yang di DataStore "remote_gateway", tidak pernah di-log.
+- `browserNavigate` masuk `SkillRunner.GOOGLE_API_TOOLS` (kini berarti
+  "tool jaringan, tidak butuh layar") supaya skill ini boleh jalan tanpa
+  layanan aksesibilitas (Orchestrator tidak diubah). `SkillRunner` punya
+  param konstruktor opsional `remoteGateway` (default null -> dibangun dari
+  MobiusAccessibilityService.instance, satu-satunya Context yang terjangkau
+  dari file ini); `SkillRunner()` di MobiusApp tetap kompilasi. Dispatch
+  Google 7 tool dipertahankan utuh.
+
+### Yang belum diuji di perangkat (jujur — VM tidak punya HP, dan full
+### Gradle build TIDAK dijalankan di slice ini atas perintah tugas)
+- (A) Interval baru benar-benar mengubah jeda swipe di HP; chip yang
+  dipilih bertahan setelah restart app.
+- (B) Daftar scan di HP Tuan (Android 11+); toggle OFF -> "buka X" ditolak
+  dengan pesan registry; toggle ON lagi -> jalan; DANA/OVO tetap ditolak
+  walau toggle ON (gate sensitif).
+- (C) "buka example.com di laptop" -> tab terbuka di Chrome laptop
+  (bridge + extension jalan, token cocok); bridge mati/token salah ->
+  pesan gagal jujur, bukan klaim sukses.
+
+### Batas yang diketahui (jujur)
+- (B) Pesan jujur "belum diizinkan" muncul di jalur skill; jalur planning
+  loop yang membuka aplikasi langsung gagal tertutup (false) dengan pesan
+  generik Tool "Could not open ..." karena ActionExecutor hanya bisa
+  mengembalikan Boolean (Tool.kt bukan milik slice ini).
+- (C) "Sudah dibuka di laptop" berarti bridge MENERIMA tugas (202 +
+  taskId), bukan tab sudah tampil — extension mem-poll tiap ~3 detik
+  (panel terbuka) atau sampai ~60 detik (service-worker alarm), jadi tab
+  muncul beberapa detik kemudian. Bila layanan aksesibilitas mati,
+  browserNavigate gagal jujur ("tidak bisa membaca pengaturan bridge")
+  karena tidak ada Context untuk membaca DataStore dari SkillRunner.
+- (C) Trigger "di laptop" bisa menangkap pertanyaan yang menyebut laptop
+  ("apa yang ada di laptop") — kartu rencana (confirmPlan) menampilkannya
+  sebelum dieksekusi, dan URL yang tidak jelas gagal jujur.
+
+## v7.9 — Verifikasi (2 putaran, agen verifikasi)
+
+**Putaran 1 (26 Nov ~02:38 WIB):** `assembleDebug` Gradle 8.9 BERHASIL 1m 15s,
+0 error. Build pertama gagal 7 error kompilasi — diperbaiki 2 penyebab kecil
+yang jelas: (1) `companion object` ilegal di dalam `object GoogleTokenStore`
+(member dipindah ke badan object); (2) celah Orchestrator: `SkillRunner.run
+(tool: Tool?)` + `callTool` membagi dispatch — tool Google jalan tanpa `Tool`
+layar, tool layar/file tanpa `Tool` gagal jujur di langkah itu;
+`Orchestrator.runSkill` hanya menolak bila skill punya langkah non-Google
+(`SkillRunner.GOOGLE_API_TOOLS` = 7 tool). APK di-sign (keystore permanen),
+SHA-256 `4e0179a79d222e6f092dca84ef12d6ae8a54817f56d962313fcbb835cb40c3d8`,
+sertifikat SHA-256 `fc30510a…` cocok.
+**Putaran 2 (26 Nov ~02:51 WIB, setelah 3 slice tambahan + entri manifest
+`<queries>`):** `assembleDebug` BERHASIL 1m 17s, 0 error, TIDAK ADA perbaikan.
+APK final di-sign ulang, SHA-256
+`b34b21f721a23dafa8ea52cb7722be54d1424ac9123061aed1d5cb85c49e5a1e`,
+sertifikat SHA-256 `fc30510a…` cocok. Integrasi diperiksa: manifest `<queries>`
+launcher ada; SkillRunner dispatch lengkap (Google 7 tool + browserNavigate +
+cek registry); ActionGate (sensitif + Google write + checkRegistry);
+SettingsScreen (kartu Akun Google + chip interval + entri registry). Grep
+secret 9/9 file slice tambahan bersih. Zip ekstensi v9 dicek tetap utuh
+(SHA-256 `9f9ad740…`).
+**Catatan ukuran APK:** 61,8 MB — praktis sama dengan v7.7/v7.8 (61,5 MB,
+OCR ML Kit sejak v6), bukan regresi.
+
+## v7.9-rebuild — CLIENT_ID OAuth terisi (26 Nov 2026 ~03:24 WIB)
+- OAuth client Android dibuat Tuan di Cloud Console (consent screen External/Testing, app MOBIUS, support achrival007@gmail.com, test user aceharival@gmail.com, 7 scope ditambah manual).
+- client_id 1035973413407-qv2q555k7qlbb1o16u41mnd3pmh48eor.apps.googleusercontent.com (dari file client_secret_....json kiriman Tuan; file itu TIDAK berisi client_secret — benar untuk client Android).
+- GoogleAuth.kt:88 CLIENT_ID diisi. Rebuild assembleDebug: BUILD SUCCESSFUL 1m 51s, 0 error.
+- APK ~/workspace/your_files/mobius-debug-v7.9.apk (overwrite build v7.9 sebelumnya yang CLIENT_ID-nya kosong), 61.636.645 byte, SHA-256 39d27365ea785e18e197a7db60277fb9d2a368c0ac895dd1435d2581297b080c, cert fc30510a... terverifikasi.
+- Catatan: Firebase TIDAK membuat OAuth client otomatis karena aplikasi Android com.mobius di Firebase terdaftar tanpa SHA-1 (oauth_client di google-services.json lama kosong). Client manual ini = benda yang sama.
+- Sisa: aktifkan 4 API (Gmail/Calendar/Drive/Docs) + unduh ulang google-services.json (browser task berjalan, task_id browser-task:5ac51f43-c9a8-50ad-91e8-ba9ac5543a1a).
+
+## v8.0 — UI rework gaya Gemini + bubble WhatsApp + bug fix input-clear (26 Nov 2026 ~03:31–03:47 WIB)
+
+Perintah Tuan 03:27–03:31: UI lama terlalu padat; tiru layar utama + drawer Gemini, disesuaikan MOBIUS; log masuk drawer; bubble chat gaya WhatsApp ("Thema WQ" ditafsirkan tema WhatsApp); JANGAN kirim link APK dulu — buat mock PNG dulu, APK hanya setelah Tuan setuju mock. Bug 03:35: pesan terkirim masih nyantol di kolom ketik — perbaiki di Home DAN panel bubble.
+Dikerjakan koordinator + 5 builder paralel (Home, Drawer+nav, Strings+Settings, Bubble theme, Mock PNG). TIDAK di-push (main agent yang push).
+
+### Yang dibangun
+- **Home baru (`ui/HomeScreen.kt`, BARU, 861 baris)** — gaya Gemini, brand MOBIUS: top bar (hamburger; tengah picker model; kanan ikon percakapan baru + avatar akun Google, atau logo bila belum login); logo + sapaan besar di tengah saat chat kosong; 4 quick chip v7.6 jadi SATU baris horizontal scrollable (aksi sama); pill input menetap di bawah (tombol "+" → bottom sheet aksi cepat berisi 4 aksi chip; mic voice input yang sudah ada; tombol Jalankan). Saat chat aktif: ChatHistoryView memenuhi ruang di atas pill; logo/sapaan/chip disembunyikan. Kartu bubble + kartu Kemampuan dicabut dari Home (pindah ke drawer / Settings).
+- **Picker model JUJUR (bukan selector palsu):** label = engine panggilan AI terakhir dari routing log (Nano/Gemini/OpenRouter; belum ada → "Otomatis"). Ketuk → ModalBottomSheet "Model & engine": engine terakhir + 3 baris rantai berstatus LIVE (Nano dari OnDeviceAI.status(); Gemini cloud AppConfig.CLOUD_MODEL + gate cloudAiAllowed; OpenRouter dari model + status kunci) + catatan rantai + tombol "Ubah di Pengaturan". TIDAK ADA opsi yang bisa dipilih — routing tetap diputuskan AIRouter per tugas. Tidak ada logika routing yang diubah.
+- **Sapaan bernama:** nama diturunkan dari email akun Google (bagian sebelum "@", buang digit, pisah [._-], segmen pertama, kapitalisasi — aceharival@gmail.com → "Aceharival"); dibaca ulang tiap ON_RESUME. Endpoint userinfo TIDAK dicoba (scope OAuth tidak punya openid — akan gagal). Tidak ada nama yang di-hardcode.
+- **Drawer (`ui/MobiusDrawer.kt` BARU + `ui/MainActivity.kt` MainTabs baru):** ModalNavigationDrawer menggantikan bottom NavigationBar sepenuhnya (bottom nav + import-nya dihapus). Isi: header logo + MOBIUS + tutup; "Percakapan baru" (clearChat + ke HOME); "Riwayat"; "Log"; "Pengaturan"; baris Bubble mengambang + Switch (start/stop sama seperti kartu Home lama); bawah: baris akun (login: huruf awal + email → Pengaturan; belum login: "Belum login Google" + ketuk → Google Sign-In). TIDAK ADA item palsu (tanpa Koleksi/Gambar/Dijadwalkan/Sesuaikan/Video/Notebook).
+- **Log (`ui/LogScreen.kt` BARU) + Riwayat chat (`ui/ChatHistoryScreen.kt` BARU):** 3 seksi HistoryScreen (step trail max 5 grup, routing log, memory + hapus) pindah verbatim ke LogScreen; `ui/HistoryScreen.kt` DIHAPUS (grep: hanya MainActivity yang memakainya). Riwayat = fullscreen ChatHistoryView read-only + tombol "Percakapan baru".
+- **Settings:** kartu Kemampuan pindah ke Settings (`ui/CapabilitiesSection.kt` BARU — CapabilityRow/A11y verbatim, diff-verified; disisipkan setelah kartu Akun Google). Semua seksi tetap terjangkau: bahasa, cloud gate, OpenRouter, Akun Google, interval auto-scroll, registry aplikasi, confirm-send, TTL, Nano, feature flags, watcher, gateway, data. `MemoryStore.kt`: +1 baris wrapper `suspend fun clearChat() = dao.clearChat()` (clearChat sebelumnya hanya ada di DAO Room).
+- **String (12 field baru, ID+EN):** drawerNewChat, drawerLog, drawerNotLoggedIn, drawerTapToLogin, homeGreetingNamed, homeModelTitle, homeModelLastUsed, homeModelAuto, homeModelOpenSettings, homeQuickActions, chatHistoryTitle, homeModelNote.
+- **Bubble chat gaya WhatsApp (`ui/ChatHistoryView.kt` + `bubble/BubbleInput.kt`):** ekor SEGITIGA ASLI (composable BubbleTail, Canvas+Path 12×8 dp; user kanan bawah warna ujung gradient, agen kiri bawah surfaceVariant + stroke glow); sudut asimetris (user bottomEnd=4, agen bottomStart=4, sisanya 16); lebar maks ~80% via BoxWithConstraints; spasi 8 dp; padding horizontal 12 dp; avatar 28dp + label MOBIUS + warna teks dipertahankan. Berlaku di Home DAN panel bubble (ChatHistoryView dipakai bersama).
+- **BUG FIX input-clear (Tuan 03:35):** Home `submitTask` + panel bubble `submitNow()` mengosongkan kolom SECARA SINKRON saat submit (teks sudah ditangkap di parameter/lokal). Pesan tetap masuk riwayat chat (addChatMessage tidak disentuh). Perbaikan koordinator: `input = ""` dipindah ke SETELAH guard blank/running (versi builder mengosongkan dulu — keyboard Send saat tugas berjalan akan menghapus teks tanpa mengirim).
+
+### Integrasi (koordinator)
+- Perbaikan: (1) urutan guard input-clear di atas; (2) `ChatHistoryView` dapat parameter baru `maxHeight: Dp = 320.dp` — Home memanggil dengan `Dp.Unspecified` agar riwayat meregang penuh di atas pill (sebelumnya cap 320dp internal membuat `weight(1f)` tidak meregang); panel bubble tetap 320dp. (3) Build putaran 1 GAGAL: import `RoundedCornerShape` ikut terhapus dari MainActivity.kt padahal GradientButton masih memakainya — import dikembalikan.
+- Build putaran 2: BUILD SUCCESSFUL 1m 24s, 0 error.
+
+### Verifikasi
+- APK `~/workspace/your_files/mobius-debug-v8.0.apk`, 61.964.325 byte, SHA-256 f58f5d5f424aa4c7e678dddf70013b72d0868800baa1e847a741df344f929e80, sertifikat SHA-256 fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e (cocok, keystore permanen). Instal sebagai UPDATE di atas v7.9, jangan uninstall.
+- Dex: GoogleAuth/GoogleApi (Gmail/Calendar/Drive/Docs), GoogleTokenStore, OnDeviceAI, OpenRouterAI, AIRouter, CLIENT_ID `1035973413407-...` (1 kemunculan), HomeScreenKt, MobiusDrawer, LogScreenKt, ChatHistoryScreenKt, AppRegistry — SEMUA isi v7.9 + UI v8.0 ada. Source: tidak ada lagi referensi NavigationBar / HistoryScreen( di kode aplikasi ("NavigationBarItem" di dex hanya kode library material3, bukan pemakaian aplikasi).
+- Mock PNG (HTML dari token yang sama, headless Chromium, 720×1560, dilihat langsung koordinator): mock-mobius-v8-home-kosong.png (143.992 B), mock-mobius-v8-home-chat.png (180.765 B), mock-mobius-v8-drawer.png (66.207 B), mock-mobius-v8-bubble.png (149.340 B); HTML di ~/workspace/mobius-android/mock/. CATATAN JUJUR: mock menampilkan gelembung dengan sudut asimetris — ekor segitiga asli di aplikasi tidak terlihat jelas di render HTML; layout/warna/isi mock setia dengan UI yang dibangun.
+
+### Belum dites di perangkat
+APK v8.0 belum diinstal di HP Tuan (tidak ada tes perangkat sama sekali): drawer buka/tutup + navigasi keempat destinasi, semua pengaturan terjangkau, log terlihat, percakapan baru, chip, mic, login Google, input-clear di kedua tempat, ekor bubble di layar nyata. Checklist tes ada di laporan koordinator ke main agent.
+
+### File diubah/ditambah (11)
+BARU: ui/HomeScreen.kt, ui/MobiusDrawer.kt, ui/LogScreen.kt, ui/ChatHistoryScreen.kt, ui/CapabilitiesSection.kt. DIEDIT: ui/MainActivity.kt (299 baris; drawer scaffold, bottom nav + Home lama + QuickChip + CapabilityRow dihapus, import RoundedCornerShape dikembalikan koordinator), ui/MobiusStrings.kt (+12 field), ui/ChatHistoryView.kt (gaya bubble + param maxHeight), bubble/BubbleInput.kt (penataan panel + submitNow), core/MemoryStore.kt (+1 baris clearChat wrapper). DIHAPUS: ui/HistoryScreen.kt. TIDAK disentuh: semua logika (PlanningAgent, ActionGate, skills, GoogleAuth/GoogleApi, AppRegistry, AutoScrollWorker), tema + palet, ekstensi (v9 tidak disentuh).
+
+## v8.1-revisi — Sapaan Home jadi kalimat acak tanpa nama (26 Nov 2026 ~04:00 WIB, atas permintaan Tuan 03:50)
+- Logika nama dari email (Aceharival) dihapus sepenuhnya dari HomeScreen.kt (fungsi displayNameFromEmail + state displayName dihapus; inisial avatar kini dari huruf pertama email saja).
+- Pool sapaan baru `homeGreetings` di MobiusStrings.kt (ID + EN, 10 kalimat tiap bahasa). ID: "Siap selalu untukmu" / "Gimana keadaanmu?" / "Apa yang membuatmu resah?" / "Ada yang bisa aku bantu hari ini?" / "Hari ini mau ke mana dulu?" / "Ceritakan, aku dengarkan." / "Lagi butuh apa?" / "Aku di sini, tinggal bilang." / "Mau mulai dari mana?" / "Satu perintah, langsung jalan." EN: padanan masing-masing.
+- Field lama homeGreetingNamed + homeGreetingTitle + homeGreetingBody dihapus (deklarasi + nilai ID + EN); tidak ada lagi referensi ke ketiganya di kode.
+- Aturan tampil: tiap kali Home kosong ditampilkan, satu kalimat dipilih acak (tidak mengulang kalimat yang sedang tampil); selama Home terbuka, berputar tiap 5 menit via LaunchedEffect + delay di composable; tanpa WorkManager, tanpa background work saat aplikasi tertutup. Ganti bahasa juga memicu pilih ulang.
+- Rebuild assembleDebug: BUILD SUCCESSFUL 3m 23s, 0 error. APK ~/workspace/your_files/mobius-debug-v8.0.apk ditimpa, 61.669.413 byte, SHA-256 4c524e4f179b0bc5302cca7c16cabaed31c5407891c8ba8f429b3374a49290e1, cert fc30510a... terverifikasi. Dex: 3 sapaan baru ada, 0 sapaan lama ("Sekarang giliran Anda bicara" / "Aceharival").
+- Mock home-kosong diregenerasi dari ~/workspace/mobius-android/mock/mock-mobius-v8-home-kosong.html dengan sapaan "Siap selalu untukmu" (720x1560, 129.487 byte); mock lain tidak berubah.
+- Catatan: sekali saya sempat salah hapus nilai homeFloatingBubble saat edit string (langsung dikembalikan + diverifikasi utuh sebelum build).
+
+## v8.1 — Adoptable kompetitor #1, #2, #3, #5 (26 Nov 2026 ~04:10 WIB; #4 relay hub DILEWAT atas perintah Tuan — antarperangkat tetap bridge lokal port 8787)
+
+Base: v8.0-revisi sapaan (SHA 4c524e4f…). Sapaan Home (pool homeGreetings) TIDAK disentuh — dex v8.1: homeGreetings ada, "Siap selalu untukmu" ada, "Aceharival" 0. Lisensi: pola Mika + Nanobrowser (Apache 2.0, adaptasi dengan atribusi di header file); pola nanoMuse Sentinel + OpenMinis (GPL) HANYA pola, tidak ada kode yang disalin; konten MinisSkills MIT dengan atribusi. TIDAK ada dependency Gradle baru. SATU permission baru: android.permission.SET_ALARM (normal, auto-granted — dibutuhkan ACTION_SET_ALARM).
+
+### #1 Verifikasi pasca-aksi + done-gate (obat bug alarm 26 Nov — false-success "Alarm berhasil diatur" padahal tidak ada alarm)
+- BARU `core/Verification.kt`: VerificationStatus (VERIFIED / UNVERIFIED / NO_EFFECT / FAILED), RunOutcome (DONE / PARTIAL / NOT_POSSIBLE / UNKNOWN), helper wait (waitForForeground, waitForTextGone di ActionExecutor), OutcomeGate.classify; atribusi Mika + Nanobrowser di header.
+- BARU skill `skills/alarm_set.json` (1 langkah `setAlarm`, maxRetries 0, timeout 30 dtk) + primitif `setAlarm` di Tool.kt: validasi jam → cek registry aplikasi Jam → `AlarmClock.ACTION_SET_ALARM` (EXTRA_HOUR/MINUTES/MESSAGE, EXTRA_SKIP_UI=true) → baca-balik via ACTION_SHOW_ALARMS, tunggu Jam foreground ≤4 dtk, cari teks "07:00"/"7:00" di layar; ketemu = sukses terverifikasi, tidak ketemu = success=true + UNVERIFIED ("belum terverifikasi", done-gate ubah run jadi PARTIAL, kata "berhasil" tidak pernah muncul tanpa bukti).
+- `core/SkillRunner.kt`: done-gate di akhir run (klasifikasi DONE/PARTIAL/NOT_POSSIBLE/UNKNOWN), dispatch setAlarm, cek registry, verifikasi Google/bridge. `core/Skill.kt`: StepResult.verification + SkillOutcome.outcome (keduanya defaulted, kompatibel).
+- `core/Tool.kt`: ToolResult +3 field defaulted; read-back di semua tool layar/file (launchApp sudah terverifikasi sejak v7.8; kini juga tap/type/submit/scroll/dll — perubahan layar dibaca-balik sebelum diklaim sukses).
+- Batasan jujur: verifikasi alarm membaca teks layar (UNVERIFIED bila aplikasi Jam tidak mengekspos waktu sebagai teks aksesibilitas); perubahan murni non-teks bisa terbaca NO_EFFECT; scroll di ujung list kini NO_EFFECT + gagal (skill yang mengharap ujung list butuh `onFail="skip"`); teks jawaban akhir LLM MASIH belum diverifikasi (sama seperti Mika).
+- Perbaikan integrasi (koordinator): 3 baris Tool.kt:307/324/341 `takeIf { it.isNotBlank() }` pada `String?` tidak compile → `takeIf { !it.isNullOrBlank() }`. Build B3 sempat terblokir error ini; 3 baris itu satu-satunya yang salah (sisa `takeIf { it.isNotBlank() }` di tree memakai receiver non-null).
+
+### #2 Guards anti-loop + koordinator eksekusi
+- BARU `agent/ExecutionGuards.kt`: state per-run; log signature pemanggilan tool dalam jendela 6 panggilan; verdict Allow/Nudge/Stop dengan alasan berbahasa Indonesia.
+- `agent/PlanningAgent.kt`: field guards; dicek setelah tiap langkah tool (screenBefore vs screenSummary) dan setelah langkah kode (hanya repeat+error); nudge masuk history sehingga prompt berikutnya membawanya. Kontrol lama TIDAK berubah: cap 15 langkah, timeout 5 menit, abort setelah 3 gagal beruntun (3-strike dievaluasi dulu).
+- `core/CommandRunner.kt`: run() kini lewat companion-object queueMutex = FIFO proses-wide; body lama pindah ke runInternal(); MAX_TOTAL_OUTPUT_CHARS = 100.000 eksplisit.
+- Ambang: repeat window 6; repeat 3x signature+outcome sama → nudge, ke-4 setelah nudge → stop; no-effect 2x → nudge, 3x → stop (hanya tool pengubah layar: launchApp, tapText, type, submit, scroll, swipe, back, home; tool baca + wait dikecualikan; layar tak terbaca = guard diam); error 5 beruntun → stop.
+- Batasan jujur: error-stop 5 tidak pernah menyala di dalam PlanningAgent (3-strike menyala duluan — backstop untuk caller lain di masa depan); no-effect heuristik dari ringkasan accessibility tree (toast sementara / kerja background tidak terlihat); nudge bergantung model membaca history; FIFO tanpa preemption/prioritas/timeout antrean; tanpa unit test; tanpa build run oleh builder (build dilakukan koordinator).
+
+### #3 Approval bertier + grants yang diingat + kartu approval lintas perangkat (via bridge lokal, BUKAN relay baru)
+- `core/ActionGate.kt`: klasifikasi tier; GateResult membawa tier + actionKey. BARU `core/ApprovalGrants.kt`: RiskTier, GrantScope, ApprovalGrant, ApprovalDecision, ApprovalRequest, grant store. Tier: SAFE (readScreen, findText, navigate, gmailSearch, calendarList, scroll, back — otomatis); MODERATE (tapText, type, launchApp, swipe, clickText/typeText laptop — approval pertama kali, bisa diingat Sekali / Chat ini / Selamanya); SENSITIVE (gmailSend, calendarCreate, submit, risk="irreversible", tulis file — SELALU approval, Sekali/Chat saja, TIDAK PERNAH Selamanya). Aturan keras di 2 lapis: FOREVER untuk SENSITIVE ditolak/diturunkan ke CHAT; `submit` tanpa flag kini SENSITIVE (dulu ALLOW — perubahan fail-closed); tulis Google tetap SENSITIVE; DENIED (bank/fintech, registry) tidak berubah.
+- Penyimpanan on-device saja: FOREVER → DataStore file `approval_grants`; CHAT → memori saja (hilang saat proses mati / endChatSession()); ONCE → tidak disimpan. Grant milik HP; laptop hanya bertanya. Kunci grant kasar (`tool:target`, mis. `tapText:com.shopee.id`, `browser:clickText:shopee.co.id`), tanpa isi pesan/kredensial. Pencabutan: ApprovalGrantsSection di Settings (per baris + "Cabut semua").
+- `core/RemoteGateway.kt`: sendBrowserTaskAndWait, parseAwaitingApproval; sendTaskAndWait kini mengembalikan pesan manusiawi untuk awaiting_approval. `core/Orchestrator.kt`: TaskHooks.confirmStepWithGrant default, requestApproval() choke point, tieredConfirmStep, label tier di kartu plan, approvalGrants + chatSessionId + endChatSession(). BARU `ui/ApprovalCard.kt`: ApprovalDialog, RemoteApprovalDialog, ApprovalGrantsSection untuk Settings. MainActivity.kt TIDAK disentuh.
+- Ekstensi: `src/core/types.ts` (pendingActions[].tier, BrowserTaskResult.approvalId), `src/core/Orchestrator.ts` (tier per aksi + approvalId di hasil awaiting_approval), `src/core/BridgeClient.ts` (umumkan kartu approval via chrome.storage.local), BARU `src/ui/ApprovalCard.ts` (kartu panel "Menunggu persetujuan di HP", read-only), `bridge/bridge.mjs` v0.3.0 (approvalId di POST /task, digema di next + /task/:id), `bridge/README.md` (protokol diperbarui).
+- Alur HP (sendBrowserTaskAndWait): kirim → poll → awaiting_approval: semua-MODERATE + grant cocok → kirim ulang langsung; kalau tidak, dialog via onApproval → disetujui → simpan grant (SENSITIVE→cap CHAT) → kirim ulang approved=true + approvalId → poll hasil akhir. SATU putaran approval saja — awaiting_approval kedua = kegagalan jujur. Tolak / tanpa UI = "tidak ada yang dijalankan di laptop".
+- Integrasi (koordinator) — WAJIB, kalau tidak ada ini MODERATE akan selalu bertanya sebagai SENSITIVE tiap langkah (regresi UX vs v8.0): (1) tier forwarding: SkillRunner.run + PlanningAgent dapat param baru `onConfirmStepWithGrant` (default null, fallback hook Boolean lama); Orchestrator meneruskan `tieredConfirmStepWithGrant(hooks)` (adapter baru ke requestApproval) ke keduanya; hook Boolean lama tetap ada sebagai fallback. (2) UI grant: HomeScreen.pendingStep kini `Pair<ApprovalRequest, CompletableDeferred<ApprovalDecision>>` + override confirmStepWithGrant → ApprovalDialog (pengganti AlertDialog Boolean lama; confirmStep lama mendelegasikan ke sana); BubbleService + BubbleInput: PanelState.StepConfirmGrant baru + override confirmStepWithGrant di panel bubble + onPanelClose menolak dengan ONCE. (3) SettingsScreen: ApprovalGrantsSection(app.orchestrator.approvalGrants) di bawah CapabilitiesSection. (4) Ekstensi `src/ui/main.ts`: mount ApprovalCard di samping TakeoverBanner (2 baris) + `npm run build` 0 error, bundle baru index-1v-UppmG.js (263,85 kB; string "Menunggu persetujuan" ada di bundle).
+- Verifikasi B3: ekstensi `npm run build` 0 error (2x); bridge smoke test (Node, port tes 18787) 7/7 PASS; Android compileDebugKotlin sempat terblokir error Tool.kt (diperbaiki koordinator, lihat #1); grep secret bersih.
+- Mock UI: HTML ~/workspace/mobius-android/mock/mock-mobius-v8.1-approval-card.html + PNG ~/workspace/your_files/mock-mobius-v8.1-approval-card.png (720×1560, dialog SENSITIVE dari laptop, FOREVER dinonaktifkan; dilihat langsung koordinator — layout/warna/isi setia; catatan: teks mock "Kirim ulang tugas yang sama dengan approved=true" adalah teks ilustratif mock, frasa teknis itu TIDAK ada di string runtime — hanya di komentar/KDoc kode).
+- Batasan jujur: openOnLaptop (SkillRunner, browserNavigate) MASIH fire-and-forget via submitTask → UNVERIFIED sesuai desain B1 (tidak diubah koordinator: mengubahnya jadi polling 60 dtk berisiko melewati timeout skill); belum ada caller produksi yang mengirim tugas browser_act dari HP, jadi kartu approval lintas perangkat infrastrukturnya lengkap + dites di bridge, tetapi pemicu end-to-end pertamanya menunggu skill browser_act berikutnya. chatSessionId = per proses aplikasi (bukan per chat HomeScreen) sampai new-chat meneruskan id chat asli. Tulis file scoped-dir tetap SAFE (ALLOW), bukan MODERATE — menaikkannya akan merusak CodeAgent (Tool.writeFileScoped tanpa hook approval dan fail-closed bila NEEDS_APPROVAL).
+
+### #5 Format skill SKILL.md + progressive disclosure + registry SQLite
+- `core/Skill.kt`: SkillSource, SkillMeta, field defaulted baru di Skill + KDoc dual-format. `core/SkillRegistry.kt` (ditulis ulang — loader dual-format, progressive disclosure, interface SkillMetaStore). BARU `core/SkillMdParser.kt` (parser frontmatter + body + blok JSON + resource loader). `core/MemoryStore.kt` (HANYA tabel skill: entity SkillMetaEntry, DAO, MIGRATION_3_4, DB v3→4, implementasi SkillMetaStore). BARU `app/src/main/assets/skills/shopee_price_search.md` (contoh, konversi 1:1 dari Shopee; JSON asli TIDAK DIUBAH sebagai fallback).
+- Format: frontmatter YAML (name wajib, title, description, version default 1, triggers comma/inline/block list) + body Markdown + blok ```json tertanam dengan skema JSON yang sama; frontmatter menang untuk metadata, blok JSON menang untuk bagian executable (params/steps/maxSteps/timeoutMs/summarize); name≠id → frontmatter menang + peringatan Logcat; parser YAML subset tulisan tangan (tanpa library baru); layout: flat `<id>.md` dan folder `<id>/SKILL.md` (+ scripts/, references/, assets/). Precedence: folder SKILL.md (3) > flat.md (2) > .json (1); file terbayang tetap di disk + log; .md rusak → fallback JSON id sama.
+- Progressive disclosure: level 1 metadata saja saat startup; level 2 body+steps saat terpicu (byId/match), di-cache, mengembalikan Skill yang SAMA yang dipakai SkillRunner; level 3 loadResource(skillId, path) on-demand, menolak `..`/path absolut. API kompatibel: metadata(), body(id), loadResource(id, path), syncMetadataToDb(), refreshFromDb(), setEnabled(id, bool), recordUse(id); all()/byId()/match() tanda tangan lama (TaskRouter + Orchestrator tidak berubah).
+- Tabel `skill_meta`: id TEXT PK, name, description, version, source ("json"/"markdown"), enabled, useCount, updatedAt; MIGRATION_3_4 = CREATE TABLE IF NOT EXISTS saja; upsert dua langkah (INSERT OR IGNORE + UPDATE hanya kolom file) supaya re-sync tidak pernah mereset enabled/useCount pengguna; clearAll() sengaja TIDAK menghapus skill_meta. Contoh kanonis: `shopee_price_search.md` (prioritas 2 mengalahkan JSON prioritas 1).
+- Integrasi (koordinator): MobiusApp.kt — `SkillRegistry(this, memoryStore)` (memoryStore sudah ada sebelum skillRegistry) + `skillRegistry.syncMetadataToDb()` sekali saat startup dari coroutine yang sama dengan purgeExpired(); Orchestrator.runSkill — `runCatching { skillRegistry.recordUse(skill.id) }` setelah skillRunner.run (DB gagal tidak pernah merusak run).
+- Verifikasi B4: parser diverifikasi via simulasi Python (frontmatter terurai, triggers = triggers JSON asli, JSON tertanam identik semantik dengan shopee_price_search.json, body 24 baris <500). Migrasi Room 3→4 + wiring runtime dilewati build koordinator (lihat Verifikasi di bawah).
+- Batasan jujur: belum dites di perangkat; Skill.body tersimpan tetapi BELUM dipakai PromptBuilder; parser frontmatter subset YAML (tanpa multi-line/nested); useCount hanya naik bila recordUse() dipanggil (kini dipanggil di Orchestrator.runSkill).
+
+### Integrasi (koordinator) — ringkas
+- Perbaikan: (1) Tool.kt:307/324/341 (lihat #1); (2) tier forwarding SkillRunner/PlanningAgent/Orchestrator (lihat #3); (3) UI grant HomeScreen + BubbleService/BubbleInput (lihat #3); (4) wiring registry MobiusApp + recordUse (lihat #5); (5) SettingsSection + mount ApprovalCard ekstensi (lihat #3).
+- TIDAK dikerjakan (celah yang didokumentasikan, bukan dilupakan): (a) PlanningAgent final summary (line ~127 `AgentResult(true, summary)`) belum melewati OutcomeGate — sukses per-langkah kini jujur (NO_EFFECT → success=false), hanya teks ringkasan akhir yang belum di-gate; (b) openOnLaptop tetap fire-and-forget UNVERIFIED (lihat #3); (c) belum ada skill browser_act dari HP sebagai pemicu pertama kartu approval lintas perangkat; (d) PromptBuilder.skillParamsPrompt belum menyertakan skill.body untuk skill .md; (e) belum ada UI Settings daftar skill + toggle enabled (metadata() + setEnabled() sudah tersedia).
+
+### Verifikasi
+- Build: assembleDebug BUILD SUCCESSFUL 1m 26s, 0 error (hanya warning lama: BubbleService SOFT_INPUT_ADJUST_RESIZE deprecated, HomeScreen LocalLifecycleOwner deprecated, RemoteGateway.kt:408-409 Java type mismatch — ketiganya sudah ada sebelum v8.1).
+- APK `~/workspace/your_files/mobius-debug-v8.1.apk`, 62.017.729 byte, SHA-256 f1d70cccfa72e7a4954b81f01feb0dc0ee9d3ee1acca763c92c5a3de15ba69cc, sertifikat SHA-256 fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e (cocok, keystore permanen). Instal sebagai UPDATE, jangan uninstall.
+- Dex: Verification, ExecutionGuards, ApprovalGrants, SkillMdParser, ApprovalCard, MobiusDrawer — semua ada; homeGreetings + "Siap selalu untukmu" ada, "Aceharival" 0 (sapaan utuh); asset skills/shopee_price_search.md + .json keduanya ada; permission SET_ALARM ada (satu-satunya permission baru).
+- Ekstensi: `npm run build` 0 error setelah mount ApprovalCard; bundle dist/assets/index-1v-UppmG.js (263,85 kB); bridge v0.3.0 smoke 7/7 PASS (oleh B3).
+- Mock: mock-mobius-v8.1-approval-card.png (720×1560, 158.809 B) dilihat langsung koordinator — dialog SENSITIVE dari laptop, FOREVER dinonaktifkan, pilihan Sekali/Chat ini/Selamanya + Tolak/Setuju; setia dengan ApprovalDialog yang dibangun.
+
+### Belum dites di perangkat
+APK v8.1 belum diinstal di HP Tuan (tidak ada tes perangkat sama sekali). Checklist tes (untuk Tuan): (1) alarm terverifikasi — "set alarm jam 07:00" → alarm benar-benar ada di aplikasi Jam, dan klaim palsu tidak muncul; (2) guards — perintah berulang / layar tidak berubah tidak menghabiskan kuota (nudge lalu stop); (3) approval tier + grants — tap/type pertama kali minta persetujuan (MODERATE, bisa diingat), kirim email/buat acara selalu minta persetujuan (SENSITIVE, tidak bisa diingat selamanya), cabut grant di Settings; (4) kartu approval lewat bridge — tugas laptop yang butuh persetujuan memunculkan kartu di panel ekstensi dan dialog di HP; (5) skill SKILL.md contoh — shopee_price_search.md jalan (prioritas di atas .json). Dependensi: tes skill Google butuh 4 API Google + google-services.json baru (tugas browser masih menunggu login Tuan sebagai achrival007) — dicatat, bukan pemblokir v8.1.
+
+### File diubah/ditambah
+BARU (Android): core/Verification.kt, core/ApprovalGrants.kt, core/SkillMdParser.kt, ui/ApprovalCard.kt, agent/ExecutionGuards.kt, skills/alarm_set.json, app/src/main/assets/skills/shopee_price_search.md. DIEDIT (Android): core/Tool.kt (setAlarm + read-back + perbaikan compile koordinator), core/SkillRunner.kt (done-gate + hook grant koordinator), core/Skill.kt, core/ActionGate.kt, core/RemoteGateway.kt, core/Orchestrator.kt (wiring #3 + recordUse koordinator), core/SkillRegistry.kt, core/MemoryStore.kt (tabel skill_meta + MIGRATION_3_4), agent/PlanningAgent.kt (guards + hook grant koordinator), accessibility/ActionExecutor.kt, core/CommandRunner.kt, app/MobiusApp.kt (wiring registry koordinator), ui/HomeScreen.kt (dialog grant koordinator), ui/SettingsScreen.kt (seksi grants koordinator), bubble/BubbleService.kt + bubble/BubbleInput.kt (panel grant koordinator), AndroidManifest.xml (SET_ALARM). BARU (ekstensi): src/ui/ApprovalCard.ts. DIEDIT (ekstensi): src/core/types.ts, src/core/Orchestrator.ts, src/core/BridgeClient.ts, src/ui/main.ts (mount koordinator), bridge/bridge.mjs (v0.3.0), bridge/README.md, BUILD-LOG.md (keduanya). TIDAK disentuh: sapaan Home (HomeScreen greeting pool + MobiusStrings homeGreetings), logika GoogleAuth/GoogleApi, tema + palet, bubble overlay (kecuali panel grant), relay/transport baru (tidak ada — bridge lokal port 8787 tetap).
+
+### Perbaikan kartu approval: bilingual ID+EN + hapus jargon (26 Nov 2026 ~04:30 WIB, atas perintah Tuan)
+
+- **Masalah:** (1) teks kartu approval v8.1 hardcode bahasa Indonesia di `ui/ApprovalCard.kt` — tidak ikut pengatur bahasa ID/EN (v7), padahal rekaman demo hackathon berbahasa Inggris; (2) baris jargon "Kirim ulang tugas yang sama dengan approved=true untuk menjalankan." tampil di kartu. **Koreksi atas catatan koordinator v8.1:** frasa itu BUKAN hanya ilustratif mock — sumber runtime-nya ada di ekstensi (`src/core/Orchestrator.ts:155`, pesan `awaiting_approval` yang dikirim bridge ke HP dan ditampilkan verbatim di dialog). Sudah diperbaiki di sumbernya.
+- **Android — `ui/MobiusStrings.kt`:** 27 field baru (apv* 18 + gw* 5 + grants 6... tepatnya: apvTitle, apvTierSafe/Moderate/Sensitive, apvHintSafe/Moderate/Sensitive, apvTaskWord, apvFromLaptop, apvOnPhone, apvRememberTitle, apvScopeOnce/Chat/Forever/ForeverUnavailable, apvApprove, apvReject, apvGrantsTitle/Desc/Empty/RevokeAll/Forever/Revoke, gwAwaiting/Rejected/StillWaiting/ResendFailed/AwaitingDefault) di data class + StringsId + StringsEn. `currentStrings` (var @Volatile, akhir file — setelah StringsEn, agar StringsId sudah terinisialisasi) untuk kode non-Composable.
+- **Android — `ui/ApprovalCard.kt`:** semua hardcode diganti `LocalStrings.current` (dialog + ApprovalGrantsSection + GrantRow). **Android — `core/RemoteGateway.kt`:** pesan alur approval v8.1 memakai `currentStrings` (gwAwaiting/gwRejected/gwStillWaiting/gwResendFailed/gwAwaitingDefault). **Root komposisi:** `ui/MainActivity.kt` (MobiusRoot) + `bubble/BubbleService.kt` (chip + panel) — `SideEffect { currentStrings = strings }` di tiap root, jadi core membaca bahasa yang sama dengan UI.
+- **Tidak disentuh (batas scope):** string outcome/reason dinamis core (SkillRunner/Orchestrator/PlanningAgent/ActionGate — sesuai boundary di header MobiusStrings.kt: hanya UI chrome statis yang diterjemahkan); konstanta MSG_* RemoteGateway (v6); layar registry v7.9 (`AppRegistrySettings.kt` masih hardcode ID — sisa untuk pass berikutnya); sapaan Home, GoogleAuth/GoogleApi, tema/palet.
+- **Ekstensi — `src/core/i18n.ts`:** 13 kunci baru (awaitingApproval, awaitingApprovalAt, actClickText/TypeText/Submit/Navigate/Scroll/Back/Home, approvalCardTitle/Hint/HintSensitive/At). **Ekstensi — `src/core/Orchestrator.ts`:** pesan awaiting ditulis ulang bahasa biasa via tf() + `describeBrowserAction` via t()/tf(). **Ekstensi — `src/ui/ApprovalCard.ts`:** judul/hint/"di {url}" via t()/tf(). **Ekstensi — `bridge/README.md`:** 2 contoh pesan diperbarui ke teks baru. Zip baru `~/workspace/your_files/mobius-extension-dist-v9.1.zip` (194.116 B, SHA-256 d0da6cd9a3bb2aa22a58e1293eddeaf8d5fc0c8d2d51cf6942eae9f9cfe8caf5, 12 file, bundle index-CXv24ITq.js 265,50 kB).
+- **Verifikasi:** assembleDebug BUILD SUCCESSFUL 44 dtk, 0 error (1x gagal dulu: `currentStrings` dideklarasi sebelum StringsId — "Variable 'StringsId' must be initialized" — diperbaiki dengan memindah deklarasi ke akhir file). APK baru `~/workspace/your_files/mobius-debug-v8.1.apk`, 62.021.825 B, SHA-256 725a4817875f8a5319df697898cca008106d92128727a9d85604924f497a07ab, sertifikat fc30510a… cocok. Dex: string EN kartu ada ("MOBIUS requests your approval", "Waiting for approval on the phone", "Remember this approval"), string ID ada, "Kirim ulang tugas yang sama" 0, literal "approved=true" 0, "Aceharival" 0, sapaan ID+EN utuh, izin tetap 13. Ekstensi `npm run build` 0 error; "Waiting for approval" 3x di bundle panel; kalimat jargon 0 di semua bundle (yang tersisa di background.js hanya kode protokol `approved !== true` + komentar, bukan teks pengguna).
+- **Mock:** `mock/mock-mobius-v8.1-approval-card.html` ditulis ulang EN + PNG baru `~/workspace/your_files/mock-mobius-v8.1-approval-card.png` (171.236 B, dilihat langsung — teks EN lengkap, tanpa jargon); versi ID `mock-mobius-v8.1-approval-card-id.html` + `~/workspace/your_files/mock-mobius-v8.1-approval-card-id.png` (163.487 B, deskripsi baru bahasa biasa). Mock lain tidak berubah.
+- **Belum dites di perangkat:** ganti bahasa ID→EN di Settings lalu buka kartu approval (dialog + grants + pesan bridge) — belum diverifikasi di HP; sama seperti v8.1, APK ini belum diinstal di perangkat.
+
+### HOTFIX P0 — Crash 100% saat launch: VerifyError di MobiusStrings (26 Nov 2026 ~04:45 WIB, dilaporkan Tuan 04:35 via screenshot)
+
+- **Gejala:** "MOBIUS terus berhenti" begitu dibuka. Crash report: `java.lang.VerifyError: Verifier rejected class com.mobius.ui.MobiusStringsKt: void com.mobius.ui.MobiusStringsKt.<clinit>() failed to verify: [0x304] Rejecting invocation, expected 27 argument registers, method signature has 28 or more` — dari `LanguageManager.<init>` (MobiusStrings.kt:37) saat MainActivity dibuka. Crash 100% di launch, sebelum UI apa pun tampil.
+- **Penyebab:** `data class MobiusStrings` (flat, 282 parameter konstruktor — 45 di antaranya apv*/gw* dari perbaikan bilingual) — ART verifier menolak `<clinit>` yang memanggil konstruktor dengan argumen sebanyak itu. Build Gradle lolos karena ini batas runtime ART, bukan error compile; hanya tes perangkat yang menangkapnya. APK v8.1-revisi-bilingual (SHA 725a4817…) tidak pernah bisa jalan di HP.
+- **Perbaikan (TIDAK membatalkan bilingual — nilai string ID+EN tidak berubah satu huruf pun):** `ui/MobiusStrings.kt` dipecah jadi data class BERSARANG per seksi yang sudah ada di file — 22 data class, masing-masing ≤25 parameter (terbanyak SettingsStrings 24, ApprovalStrings 23, GatewayStrings 22, PanelStrings 22, MobiusStrings top-level 22). Kedua instance (StringsId baris ~449, StringsEn ~790) ditulis ulang dengan konstruktor bersarang; SEMUA call site (302 akses di 21 file: `strings.`/`s.`/`currentStrings.`/`stringsFor(...).`) diperbarui ke `strings.<grup>.<field>`. Refactor dilakukan dengan script Python (parse + regenerate + verifikasi nilai byte-identik), bukan edit manual.
+- **Bukti statis (penghitung parameter dijalankan pada file terinstal):** TabsStrings 3, HomeStrings 21, CapFixStrings 5, ChipsStrings 9, DialogsStrings 14, HistoryStrings 9, SettingsStrings 24, OpenRouterStrings 9, FlagsStrings 18, FlagsMoreStrings 16, WatcherStrings 18, WatcherFormStrings 13, GatewayStrings 22, PanelStrings 22, BubbleStrings 7, OnboardingStrings 19, OnboardingActionsStrings 9, AttachStrings 2, SummarizeStrings 7, DrawerStrings 4, HomeModelStrings 8, ApprovalStrings 23, MobiusStrings 22 — semuanya ≤25. Nilai 282 field × 2 bahasa diverifikasi byte-identik dengan sebelum refactor.
+- **Verifikasi:** assembleDebug BUILD SUCCESSFUL 52 dtk, 0 error (hanya 2 warning deprecation lama: HomeScreen/OnboardingScreen LocalLifecycleOwner). APK `~/workspace/your_files/mobius-debug-v8.1.apk` (nama tetap v8.1 — ini hotfix), 62.030.017 byte, SHA-256 b7c80c3225af5a2e9f770b7a3fb16a4305656349a371c6887aba332ef8ece9dd, sertifikat SHA-256 fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e (cocok, keystore permanen). Instal sebagai UPDATE. Dex: ke-22 nested class ada; "Siap selalu untukmu" 1, "Always ready for you" 1, "MOBIUS requests your approval" 1, "MOBIUS meminta persetujuan" 1; "Aceharival" 0, "approved=true" 0, "Kirim ulang tugas yang sama" 0; izin tetap 13. Mock tidak berubah (tidak diregenerasi). Ekstensi v9.1 TIDAK disentuh (crash Android-only).
+- **Pelajaran (aturan baru):** perubahan sistem string wajib dicek jumlah parameter konstruktor sebelum kirim — tiap data class di MobiusStrings.kt harus ≤25 parameter; bila satu grup tumbuh melewati itu, pecah grupnya dulu. Gradle tidak menangkap batas ini. Header file kini memuat peringatan ini.
+- **Belum dites di perangkat:** tidak ada emulator di sini — verifikasi akhir tetap Tuan membuka APK ini di HP. Bila masih crash, kirim lagi screenshot "Lihat ringkasan"-nya.
+
+## v8.1-hotfix-2 — Teks hitam di Settings + tidak ada tombol kembali (26 Nov 2026 ~04:52 WIB, dari tes perangkat Tuan pada APK hotfix SHA b7c80c32…)
+
+Tuan melaporkan (04:48): (1) semua tulisan di Settings (bagian v6 feature flags) berwarna HITAM di atas background gelap — hampir tidak terbaca; (2) tidak ada tombol kembali di Settings, tombol Back HP malah menutup aplikasi. Google login error 400 invalid_request — BUKAN bagian perbaikan ini (perbaikan console oleh Tuan, GoogleAuth.kt tidak disentuh).
+
+### Bug 1 — teks hitam: penyebab AKAR (bukan force-dark semata)
+- Compose `LocalContentColor` default-nya `Color.Black`; tidak ada Scaffold/Surface di tree layar ini yang pernah menyediakan `onSurface`. HomeScreen selamat karena semua Text()-nya memakai warna eksplisit; Settings/Log/History/drawer mengandalkan warna default → hitam di background #04000F. (Hipotesis force-dark MIUI tetap dipasang pengamannya, tapi bukan penyebab utama — buktinya: toggle ungu tetap ungu dan judul `tertiary` tetap terlihat, hanya teks tanpa warna yang hitam.)
+- **Perbaikan berlapis:**
+  1. Akar: `MainTabs` membungkus isi destination dalam `CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface)` — persis yang dilakukan Scaffold. Tidak ada lagi Text() di tree ini yang bisa jatuh ke hitam.
+  2. Eksplisit: 45 Text() di jalur Settings/Log/History diberi warna — judul/label `onSurface`, deskripsi/status `onSurfaceVariant` (FeatureFlagsSettings 3, SettingsScreen 8, LogScreen 3 empty-state, ChatHistoryScreen 1, MobiusDrawer 3, GoogleAccount 2, OpenRouter 2, RemoteGateway 4, WatcherRules 13, AppRegistry 3, ApprovalGrants 3). Audit akhir: Text() tanpa warna yang tersisa HANYA yang warnanya disediakan komponennya sendiri (label/placeholder TextField, label Button/Chip, isi Card/AlertDialog — Card & dialog menyediakan onSurface).
+  3. Pengaman tema: `values/themes.xml` + `values-night/themes.xml` (baru) memakai `android:forceDarkAllowed="false"` — sistem tidak boleh memaksa-invert aplikasi dark-themed ini. Nilai warna tema dan nilai string TIDAK diubah.
+- **Verifikasi:** assembleDebug BUILD SUCCESSFUL 34 dtk, 0 error (1 warning deprecation lama, bukan dari perubahan ini). `aapt2 dump resources`: Theme.Mobius ter-compile dalam 3 config — default, `(night)`, dan `(v29)` size=4 (butir ke-4 = forceDarkAllowed). Dex: `BackTopBar` 6, `MobiusBackIcon` 4. String utuh: "Siap selalu untukmu" 1, "Always ready for you" 1, "MOBIUS requests your approval" 1, "MOBIUS meminta persetujuan" 1; "approved=true" 0, "Aceharival" 0. Izin tetap 13.
+
+### Bug 2 — tidak ada tombol kembali
+- Penyebab TERKONFIRMASI: navigasi MainTabs hanya state switch `var destination` + `when (destination)` — tanpa back stack, tanpa BackHandler, tanpa panah kembali.
+- **Perbaikan:** (a) `BackHandler` di MainTabs — destination != HOME → Back kembali ke HOME; di HOME → Back tetap keluar aplikasi seperti biasa; drawer terbuka → Back menutup drawer dulu. (b) `BackTopBar` baru (panah kembali vector Material arrow_back, digambar dari path data seperti ikon lain — tanpa dependensi baru) di Settings, Log, dan Chat History; ketuk panah = kembali ke HOME. (c) `BackHandler` di SettingsScreen untuk sub-layar AppRegistry — Back dari registry kembali ke Settings, bukan ke HOME. Perilaku drawer tidak diubah.
+- **Verifikasi:** sama seperti Bug 1 (build + dex). BackHandler & panah hanya bisa dibuktikan penuh lewat tes di HP Tuan.
+
+### APK
+- `~/workspace/your_files/mobius-debug-v8.1.apk` (nama tetap v8.1), 62.496.961 byte, SHA-256 d85f00c8eb25e34991f59a58c00480dc66cc83beaa301f2aaf8295ddfd545293, sertifikat SHA-256 fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e (cocok, keystore permanen). Instal sebagai UPDATE. SHA lama b7c80c32… tidak berlaku. Mock tidak berubah. Ekstensi v9.1 TIDAK disentuh. GitHub TIDAK di-push.
+- **Belum dites di perangkat:** tidak ada emulator di sini — verifikasi akhir tetap Tuan membuka Settings di HP: teks harus terang, panah kembali harus ada, Back HP harus kembali ke Home.
+- **Catatan untuk nanti (di luar cakupan perbaikan ini):** bubble overlay (BubbleService) adalah composition root terpisah dan TIDAK mendapat provider onSurface ini — bila teks di panel bubble juga hitam, perbaiki di sana dengan pola yang sama.
+
+## v8.1-hotfix-3 — Skill Gmail gagal: "missing parameter/var '$query'" (26 Nov 2026 ~05:36 WIB, dari tes perangkat Tuan pada APK SHA d85f00c8…)
+
+Tuan melaporkan (05:35, screenshot Log): perintah "cek email" gagal 2x — `gmailSearch — missing parameter/var '$query' (0ms)`, gagal SEBELUM memanggil Gmail. (Di log yang sama terlihat juga alarm SET_ALARM masih gagal — itu masalah izin MIUI terpisah, BUKAN bagian perbaikan ini.)
+
+### Penyebab AKAR: parser membuang default kosong (bukan runner yang lupa menggabungkan)
+- Skill `google_gmail_read.json` mendeklarasi param `query` dengan `"default": " "` dan `required: false`; langkahnya memanggil gmailSearch dengan args `{"query": "$query"}`. Deskripsi skill: "Tanpa kata kunci, menampilkan email terbaru."
+- `SkillRunner.run()` SUDAH menggabungkan default ke vars (baris 94-96: `params[p.name] ?: p.default`), dan pola yang sama ada di `TaskRouter.extractSkillParams` dan `Orchestrator.describePlan` — jadi diagnosis awal "tidak ada yang menggabungkan default" TIDAK tepat.
+- Cacat sebenarnya ada di `Skill.kt:196` (`parseSkill`): `p.optString("default").takeIf { it.isNotBlank() }` — default `" "` (satu spasi) adalah blank menurut Kotlin, jadi `default` menjadi `null` saat parse. `vars` tidak pernah mendapat `query`, dan `resolveRefs("$query")` melempar `IllegalArgumentException("missing parameter/var '$query'")`. Build Gradle lolos (logika parse, bukan error compile); hanya tes perangkat yang menangkapnya.
+- Bug laten yang sama mengintai 3 param lain: `google_calendar_create.json` (`end`, `attendees`, `description` — semuanya `" "`) — membuat acara tanpa ketiganya akan gagal dengan cara yang sama.
+
+### Perbaikan
+- **Akar (Skill.kt):** parse default dipertahankan apa adanya bila berupa string — termasuk string kosong: `p.opt("default")` → `is String -> nilai`, `is Number -> toString()` (koersi optString lama dipertahankan), selain itu `null`. Kunci absen / JSON null tetap berarti "tanpa default" (fail-closed dipertahankan: param wajib tanpa default tetap gagal seperti sebelumnya). Perbaikan ini menutup ketiga tempat penggabungan sekaligus (Runner, TaskRouter, Orchestrator.describePlan) dan mencakup skill format .md (SkillMdParser memakai parseSkill yang sama).
+- **Data skill (bersihkan hack spasi):** default `" "` → `""` di `google_gmail_read.json` (query) dan `google_calendar_create.json` (end, attendees, description). `""` adalah nilai jujur untuk "tidak ada nilai".
+- **gmailSearch dengan query kosong — SUDAH benar, tidak diubah:** `SkillRunner.googleSearchGmail` mem-trim query lalu `GoogleApi.searchGmail("")` memanggil `messages?maxResults=5` tanpa parameter `q` → Gmail API mengembalikan email terbaru dari inbox. `createCalendarEvent` dengan end kosong → `normalizeDateTime("")` null → end = start + 1 jam (sesuai deskripsi skill); description/attendees kosong → dihilangkan dari body.
+- **Audit skill lain (simulasi parse untuk semua 11 skill):** hanya 4 param yang diperbaiki (gmail query + calendar end/attendees/description). Yang lain tidak berubah: alarm_set minute "0"/label "Alarm", calendar_today day "hari ini" (sudah non-blank, selamat dari dulu); semua param required (gmail_send to/subject/body, docs_read query, drive_search query, laptop url, shopee/tokopedia query, calendar title/start, alarm hour) tetap tanpa default → tetap fail-closed bila hilang.
+
+### APK
+- `~/workspace/your_files/mobius-debug-v8.1.apk` (nama tetap v8.1), 61.788.353 byte, SHA-256 21c3533efe73ff334022e11438182f019675897aa9e55357b908ca91cd454af1, sertifikat SHA-256 fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e (cocok, keystore permanen). Instal sebagai UPDATE. SHA lama d85f00c8… tidak berlaku. Mock tidak berubah. Ekstensi v9.1, GoogleAuth.kt/login Google, dan perbaikan strings & UI sebelumnya TIDAK disentuh. GitHub TIDAK di-push.
+- **Verifikasi:** assembleDebug BUILD SUCCESSFUL 1m 32s, 0 error. Izin tetap 13 (SET_ALARM ada). Dex: "Siap selalu untukmu" 1, "Always ready for you" 1, "MOBIUS requests your approval" 1, "MOBIUS meminta persetujuan" 1, BackTopBar 6, ApprovalStrings 5, HomeStrings 5; "approved=true" 0, "Aceharival" 0 — perbaikan hotfix 1 & 2 utuh. Asset di dalam APK: google_gmail_read.json default query `''`, google_calendar_create.json end/attendees/description `''`.
+- **Belum dites di perangkat:** tidak ada emulator di sini — verifikasi akhir tetap Tuan mengetik "cek email" di HP: harus menampilkan email terbaru, bukan lagi "missing parameter/var '$query'".
+
+## v8.1-hotfix-4 — "buka YouTube" / "bukaa brave" malah ke laptop (26 Nov 2026 ~05:47 WIB, dari komplain Tuan)
+
+Tuan (05:46): "Bentar muse, kebanyakan eksekusi harus bridge dulu ke laptop. Padahal kan harusnya gk semua di oper kesna" — perintah lokal "buka YouTube" dan "bukaa brave" dijalankan sebagai skill "Buka di laptop" (bridge), padahal harusnya buka aplikasi DI HP.
+
+### Penyebab AKAR: kata generik "buka" menumpuk skor di SkillRegistry.match()
+- `core/SkillRegistry.kt` `match()`: frasa multi-kata yang terkandung +3, satu kata +2, ATAU "kata mana pun dari frasa trigger ada di permintaan" +1 — per trigger, tanpa dedupe.
+- Skill `laptop_browser_open` punya 3 trigger yang mengandung kata "buka": "buka di laptop", "buka di komputer", "buka di pc". Perintah "buka youtube": tidak ada frasa laptop yang terkandung, tapi kata "buka" cocok di ketiga trigger itu → +1 × 3 = skor 3 = ambang confident → MATCH laptop. "bukaa brave" sama (substring "buka" ada di "bukaa") → skor 3 → MATCH laptop. Jadi kata kerja generik "buka" saja sudah cukup memicu skill laptop, tanpa satu pun kata laptop ("di laptop"/"komputer"/"pc") di perintah.
+- Tidak ada skill lokal "buka aplikasi" yang bersaing: membuka aplikasi hanya ada sebagai tool `launchApp` di planning loop — dan keyword match mendahului klasifikasi LLM, jadi loop itu tidak pernah dapat kesempatan.
+- Konfirmasi: `browserNavigate` untuk "bukaa brave" gagal dengan JUJUR (URL tidak jelas) — itu bukan bug; bug-nya adalah routing-nya.
+
+### Perbaikan (2 lapis)
+1. **Dedupe scoring — `core/SkillRegistry.kt` `match()`:** kata yang sama dari beberapa trigger HANYA dihitung sekali per skill (`countedWords` per skill; +1 per trigger yang punya ≥1 kata SEGAR di request). Cabang +3/+2 frasa TIDAK disentuh: frasa laptop asli ("buka di laptop") tetap +3. Ambang (≥3 + kalahkan runner-up ketat) tidak berubah.
+2. **Jalur lokal "buka aplikasi" — `core/Orchestrator.kt` `executeSingle` (SEBELUM triage/routing) + `parseLocalLaunch` + `runLocalLaunch`:** perintah "buka <nama aplikasi persis>" dibuka DI HP via `launchApp` terverifikasi — tanpa panggilan model, tanpa bridge. Penempatan di Orchestrator (bukan skill JSON baru): skill butuh param `package` dari LLM/heuristic yang tidak bisa me-resolve nama ke package secara deterministik; SkillRunner juga tidak me-resolve nama. Parse murni: penanda laptop ("di laptop"/"di komputer"/"di pc"/"on laptop"/"on pc") selalu menang → skill bridge; kata kerja "buka" (toleran typo "bukaa"/"bukaaa")/"bukakan"/"open" + awalan "tolong " opsional; nama harus PERSIS nama/alias KnownApps (`resolvePackage` tanpa taskText — tanpa tebakan); situs/URL ('.'/'/') dan nama tak dikenal jatuh ke jalur lama. Gate yang dihormati, urutan sama seperti SkillRunner/PlanningAgent: (1) ActionGate.check — bank/fintech DENIED (hard floor); (2) AppRegistry allowlist Tuan — toggle OFF = DENIED dengan pesan ke Settings; (3) approval MODERATE pertama kali (bisa diingat sekali/chat ini/selamanya via grants — tier + actionKey yang sama dengan launchApp planning loop; grant tersimpan melewati dialog); (4) `Tool.launchApp` terverifikasi di bawah screen lock (ActionExecutor mengecek registry sekali lagi sebagai enforcement terakhir). Tanpa Tool (aksesibilitas mati) → pesan a11y yang jujur, bukan error model. Trail dicatat ("Buka aplikasi") agar muncul di layar Log. Pesan sukses "Membuka <Nama>." (string dinamis ID, sesuai boundary terjemahan).
+3. **KnownApps + Brave:** `"brave" to "com.brave.browser"` + display "Brave" (package resmi terverifikasi via Play Store, 26 Nov 2026) — browser default Tuan; tanpa ini "bukaa brave" jatuh ke planning loop yang menebak-nebak package.
+
+### Simulasi skor (script /tmp/mobius-score-sim.py, trigger asli dari JSON, logika Kotlin ditiru persis)
+| Perintah | LAMA | BARU |
+|---|---|---|
+| buka YouTube | laptop skor 3 → MATCH | laptop skor 1 → TIDAK match |
+| bukaa brave | laptop skor 3 → MATCH | laptop skor 1 → TIDAK match |
+| buka youtube di laptop | laptop skor 10 → MATCH | laptop skor 4 → MATCH |
+| cek email | gmail skor 7 (ke-2: 3) → MATCH | gmail skor 4 (ke-2: 1) → MATCH |
+| alarm jam 7 | alarm skor 7 → MATCH | alarm skor 4 → MATCH |
+| buka shopee | TIDAK match (seri 3 vs 3) | shopee skor 3 (ke-2: 1) → MATCH * |
+| buka gmail | TIDAK match (seri 3 vs 3) | gmail skor 3 (ke-2: 1) → MATCH * |
+| buka whatsapp / buka dana / buka chrome | laptop skor 3 → MATCH | laptop skor 1 → TIDAK match |
+| cari harga sepatu | TIDAK match (seri 6 vs 6) | TIDAK match (seri 4 vs 4) |
+| harga sepatu | TIDAK match (seri 4 vs 4) | TIDAK match (seri 1 vs 1) |
+| jadwal besok / cek jadwal / cari file / baca dokumen | semua MATCH | semua tetap MATCH (skor turun, margin aman) |
+| tampilkan youtube di laptop / buka youtube di komputer / buka di laptop youtube.com | laptop MATCH | laptop tetap MATCH (skor 5/5/8) |
+
+\* EFEK SAMPING JUJUR dari dedupe: "buka shopee"/"buka gmail" kini match skill-nya (dulu seri laptop 3 vs 3 menahannya). Di runtime ini TIDAK PERNAH tereksekusi: jalur lokal berjalan SEBELUM registry.match() dan mencegat "buka <aplikasi>" dulu — Shopee/Gmail dibuka sebagai aplikasi, bukan sebagai skill. Bila jalur lokal pernah dilewati, "buka shopee" akan menjalankan skill harga dengan query "buka" (bogus) — dicatat sebagai batasan yang diketahui, bukan diperbaiki di sini (perilaku yang benar adalah jalur lokal).
+
+### Audit penumpukan (semua skill, kata yang muncul di >1 trigger)
+alarm_set: alarm 5x, saya 2x; google_calendar_create: buat 3x, acara 3x, jadwalkan 2x, tambah 2x; google_calendar_today: jadwal 5x, besok/agenda/hari/ini 2x; google_docs_read: baca 3x, dokumen 2x; google_drive_search: drive 5x, cari 3x, file 3x; google_gmail_read: email 5x, baca 2x, gmail 2x; google_gmail_send: email 3x, kirim 3x; laptop_browser_open: laptop 6x, buka 3x, komputer 3x, tampilkan 2x; shopee/tokopedia: harga 4x, shopee/tokopedia 2x. Dedupe menutup SEMUA penumpukan ini sekaligus (kontribusi tiap kata generik kini maksimal +1 per skill).
+
+### Simulasi jalur lokal (script /tmp/mobius-local-launch-sim.py, 24 probe)
+BUKA LOKAL: buka YouTube → com.google.android.youtube; bukaa brave → com.brave.browser; buka shopee → com.shopee.id; buka gmail → com.google.android.gm; buka whatsapp, buka chrome, buka yt (alias), tolong buka youtube, buka aplikasi youtube, buka google calendar, open youtube, bukakan whatsapp. DITOLAK ActionGate (sensitif): buka dana, buka ovo. Ke jalur bridge: buka youtube di laptop, tampilkan youtube di laptop, buka di laptop youtube.com. Ke jalur lama: buka jam 7 (nama tidak persis), buka youtube.com, buka example.com, buka (tanpa nama), buka telegrm (typo, tidak dikenal). Tidak disentuh jalur lokal: cek email, alarm jam 7.
+
+### APK
+- `~/workspace/your_files/mobius-debug-v8.1.apk` (nama tetap v8.1), 62.062.785 byte, SHA-256 91df9410bda67a78540423d7e241fa1e6474d5c87c225a8454a227c25a9afb28, sertifikat SHA-256 fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e (cocok, keystore permanen). Instal sebagai UPDATE. SHA lama 21c3533e… tidak berlaku. Mock tidak berubah. Ekstensi v9.1, GoogleAuth.kt/login Google, dan hotfix-1/2/3 TIDAK disentuh. GitHub TIDAK di-push.
+- **Verifikasi:** assembleDebug BUILD SUCCESSFUL 53 dtk, 0 error. Izin tetap 13 (SET_ALARM ada). Dex: "LocalLaunch" 16, "Buka aplikasi" 2, "Membuka " 1, "com.brave.browser" 1; hotfix-1/2/3 utuh — "Siap selalu untukmu" 1, "Always ready for you" 1, "MOBIUS requests your approval" 1, "MOBIUS meminta persetujuan" 1, BackTopBar 6; "approved=true" 0, "Aceharival" 0. Asset di dalam APK: google_gmail_read.json default query '' (hotfix-3 utuh); trigger laptop_browser_open.json tidak diubah.
+- **Belum dites di perangkat:** tidak ada emulator di sini — verifikasi akhir tetap Tuan mengetik "buka YouTube" di HP: YouTube harus terbuka DI HP (kartu approval MODERATE muncul pertama kali; bila Tuan pilih "ingat selamanya", buka berikutnya langsung tanpa dialog), dan "buka youtube di laptop" tetap ke bridge. Bila "buka YouTube" masih ke laptop, kirim lagi screenshot Log-nya.
+
+## 2026-11-26 — Hotfix keamanan RemoteGateway (approvalId + timeout poll)
+- **RemoteGateway.kt — `finishApprovedRound`:** fallback `?: UUID.randomUUID()` DIHAPUS. Bila `awaiting.approvalId` null/blank: gagal jujur — tidak ada yang dikirim ke bridge, pemanggil menerima string baru `gwApprovalIdMissing`. Import `java.util.UUID` dihapus (sudah tidak dipakai lagi di file ini).
+- **RemoteGateway.kt — timeout:** `DEFAULT_POLL_TIMEOUT_MS` 60_000L → 120_000L (berlaku untuk `pollResult()`, `sendTaskAndWait()`, `runBrowserRound()`); teks `MSG_TIMEOUT` "60 detik" → "120 detik". Tidak ada varian bahasa Inggris dari pesan ini di MobiusStrings.kt (grep "60 seconds"/"gwTimeout" nihil) — hanya satu string yang diubah.
+- **MobiusStrings.kt — `GatewayStrings`:** field baru `gwApprovalIdMissing` (ID: "Persetujuan tanpa ID (approvalId kosong) — tidak ada yang dikirim ke laptop, coba lagi."; EN: "The approval has no ID (empty approvalId) — nothing was sent to the laptop, please try again."). Jumlah parameter data class 22 → 23, masih di bawah batas ~24 (pelajaran hotfix-1). Logika grant/dialog tidak diubah; perilaku approval normal tidak berubah.
+- **Verifikasi:** `assembleDebug` BUILD SUCCESSFUL 1m 40s, 0 error (gradle-8.9 biner cache + JDK 21 + ANDROID_HOME=~/android-sdk; catatan: env tugas tidak menyebut ANDROID_HOME — tanpanya build gagal "SDK location not found", 37 dtk). Warning lama di baris 413–414 (`optString("result", null as String?)` di `pollInternal`) bukan dari perubahan ini. Grep: `UUID.randomUUID` 0 di RemoteGateway.kt; `DEFAULT_POLL_TIMEOUT_MS = 120_000L`; `MSG_TIMEOUT` menyebut 120 detik. GitHub TIDAK di-push; APK tidak dikirim ke mana pun.
+
+## 2026-11-26 — v8.2: Perbaikan audit ChatGPT atas commit e5671560 (4 keluhan Tuan)
+
+Perintah Tuan 26 Nov 17:24 — perbaiki aplikasi sesuai audit ChatGPT (audit source commit
+e5671560 "MOBIUS Android v7.9–v8.1"). Dikerjakan koordinator + 4 subagen (satu per workstream,
+urutan sesuai roadmap audit). SEMUA klaim audit diverifikasi dulu terhadap source; satu klaim
+dinyatakan SALAH (tidak ada screenshot diam-diam) dan satu klaim SEPARUH SALAH (tidak ada
+konstruktor MobiusStrings yang mencapai 25 — maks 24). TIDAK di-push ke GitHub (menunggu
+perintah Tuan; perbaikan approval-path 12:15 juga masih unpushed). APK v8.2 dibangun dari
+source ini — SUDAH termasuk perbaikan approval-path 12:15 (bridge v0.4.0).
+
+### Bug 4 — App Registry & Screen Reader (P1, dikerjakan dulu per roadmap)
+- **Klaim BENAR:** `AppRegistry.kt:67` memakai `MATCH_DEFAULT_ONLY` (hanya activity dengan
+  `CATEGORY_DEFAULT` yang cocok; launcher standar `ACTION_MAIN`+`CATEGORY_LAUNCHER` terbuang
+  diam-diam). `Tool.kt:241` `texts.take(10).joinToString(" | ").take(500)` — AI hanya menerima
+  10 teks/500 karakter padahal `readScreen` mengumpulkan 100 elemen; `PlanningAgent.observe()`
+  hanya meneruskan `r.message`, `r.data` tidak pernah dipakai. `findByText()` hanya cocok
+  `node.text`, bukan `contentDescription`; fallback `text ?: contentDescription` membuang
+  description bila `text` non-null tapi kosong (`""`).
+- **Klaim SALAH:** tidak ada kode screenshot diam-diam / OCR layar di mana pun
+  (grep `takeScreenshot|MediaProjection|PixelCopy|createScreenCapture` kosong di seluruh
+  sumber; OCR hanya untuk foto lampiran user). Fallback screenshot/OCR TIDAK dibangun
+  (butuh izin capture, hormati secure window).
+- **Perubahan `core/AppRegistry.kt`:** `scanInstalled()` flag `MATCH_DEFAULT_ONLY` → `0`
+  (LauncherApps tidak dipakai — flags 0 cukup, tanpa izin baru); `QUERY_ALL_PACKAGES` TIDAK
+  diminta. API baru `resolvePackageFromScan(name)` + overload list (resolve dari hasil scan:
+  package persis → label persis ternormalisasi → prefix → contains dua arah → segmen package;
+  fallback `KnownApps`). `normalizeAppName()` (lowercase + buang spasi/tanda baca). Komentar
+  stale soal manifest diperbaiki; komentar stale di `ui/AppRegistrySettings.kt:60-62` juga
+  diperbaiki koordinator.
+- **Perubahan `accessibility/ScreenReader.kt`:** `ScreenNode` baru (text, contentDescription,
+  viewId, className, clickable, editable, scrollable, bounds: Rect, enabled, visible +
+  `displayText` + `isActionable`). `snapshot(pkg, limit=500)` + `compressForAi(nodes,
+  maxChars=4000)` + `CompressedScreen` (kompresi berbasis relevansi: editable → clickable →
+  terlihat; dedup teks identik; header jujur "Layar: T elemen (S ditampilkan, B terpotong,
+  D duplikat dihapus)"; total = shown+truncated+deduplicated+skipped selalu klop; node mentah
+  TIDAK PERNAH ke AI). `snapshotText()` satu panggilan. `findByText()`/`findByTextContains()`
+  kini cocok `text` ATAU `contentDescription`. Catatan penamaan: data class kaya dinamai
+  `ScreenNode`, bukan `ScreenSnapshot` — nama itu sudah dipakai `Verification.kt:71`.
+- **Perubahan `core/Tool.kt`:** `readScreen()` ditulis ulang — message kini `CompressedScreen.text`
+  (maks 4000 karakter); bentuk `data` dipertahankan (`count` + entri terindeks `"<i>"`, skill
+  `$storeAs.0` tetap jalan); `count` kini jumlah baris yang DITAMPILKAN + `totalNodes` /
+  `truncated` / `deduplicated`.
+- **Perubahan `agent/PlanningAgent.kt`:** `observe()` `readScreen(pkg, 100)` → `readScreen(pkg, 200)`.
+
+### Bug 1 — Accessibility Lifecycle (P1)
+- **Klaim BENAR:** `onServiceConnected()` mengisi singleton `instance`; `onUnbind()`/`onDestroy()`
+  mengosongkannya; `buildTool()` hanya bekerja bila singleton tersedia; izin ON ≠ service hidup
+  (sudah dibedakan sejak v7.7: enum `AccessibilityState` OFF/ENABLED_NOT_RUNNING/LIVE — yang
+  belum ada adalah versi reaktifnya).
+- **Perubahan (file baru `core/AccessibilityConnection.kt`):** single source of truth status
+  koneksi — `MutableStateFlow<AccessibilityState>` privat + `state: StateFlow` publik;
+  `onServiceConnected()` → LIVE, `refresh(ctx)` (toggle Settings + instance → OFF /
+  ENABLED_NOT_RUNNING / LIVE). TIDAK PERNAH mengaktifkan Accessibility paksa (hanya baca status).
+- **Perubahan `accessibility/MobiusAccessibilityService.kt`:** log + update state di semua
+  transisi, tag `MobiusA11y`: connected (LIVE), unbind + destroy (refresh), interrupt (log saja).
+- **Perubahan `core/PermissionManager.kt`:** `accessibilityConnectionState: StateFlow`,
+  `init { refresh() }`, `refreshAccessibilityState()`, `isAccessibilityServiceLive()`;
+  `accessibilityState()`/`isAccessibilityEnabled()` didelegasikan ke `AccessibilityConnection`.
+- **Perubahan `core/Orchestrator.kt` (`buildTool()`):** health check eksplisit — bila service
+  tidak LIVE, log warning + null → pemanggil menjawab pesan a11y yang jujur (bukan crash,
+  bukan sukses palsu). `accessibilityUnavailableMessage()`: kasus ENABLED_NOT_RUNNING kini
+  menambahkan panduan pemulihan (`a11yRecoveryMsg` di `CapFixStrings`, 5 → 6 field).
+- **Perubahan `ui/HomeScreen.kt` (koordinator):** observer ON_RESUME kini juga memanggil
+  `app.permissions.refreshAccessibilityState()` di samping `refreshAuth()` (baris ~267).
+- **Jujur belum terverifikasi:** penyebab spesifik pemutusan di HP Tuan perlu Logcat
+  (`adb logcat -s MobiusA11y`); JANGAN berspekulasi.
+
+### Bug 2 — Command Routing (P1)
+- **Klaim BENAR:** hotfix-4 ADA — `parseLocalLaunch(text)` sebelum routing AI
+  (`Orchestrator.kt:314-316` lama); `KnownApps` `"youtube"` → `com.google.android.youtube`;
+  `OPEN_VERB_REGEX` mendukung "buka YouTube". Peringatan audit dipatuhi: TIDAK ada hotfix
+  duplikat untuk "buka YouTube" — yang ditambah adalah trace + variasi + wiring scan.
+- **Perubahan `core/Orchestrator.kt`:** `parseLocalLaunch` kini suspend, mengembalikan sealed
+  class `LocalLaunchParse` (`Launch` / `Ambiguous` / `NotLocal`). `resolveLocalApp(name)` —
+  resolusi SATU scan: (1) label persis dari scan, (2) nama/alias persis KnownApps yang
+  TERINSTAL ("wa"→WhatsApp, "yt"→YouTube — tanpa ini "wa" kalah fuzzy dari "Waze"),
+  (3) jalur utama `AppRegistry.resolvePackageFromScan(name, apps)`, (4) fallback
+  `KnownApps.resolvePackage`. Bila >1 kandidat fuzzy tanpa label persis → `Ambiguous`
+  (minta pengguna memilih, JANGAN tebak).
+- Normalisasi: kata kerja `bukain` ditambahkan ke `OPEN_VERB_REGEX`
+  (`^(bukakan|bukain|buka+|open)\s+(.+)$`); awalan `tolong ` (berulang); prefix `aplikasi `;
+  kata pengisi akhir dihapus berulang (`dong`, `ya`, `sekarang`, `aja`, `dulu`, `deh`, `sih`,
+  `nih` — hanya kata utuh, "Daya"/"Ayah" aman); tanda baca akhir dihapus. Penanda laptop
+  diperkuat: `hasLaptopMarker()` — `LAPTOP_MARKERS` + `LAPTOP_WORD_REGEX`
+  (`\b(laptop|komputer|pc)\b`), dicek pada teks penuh SEBELUM normalisasi apa pun —
+  "buka youtube di laptop" tetap ke bridge.
+- **Routing trace (file baru `core/RoutingTrace.kt`, tag `MobiusRouting`):** baris 1 =
+  hasil parse + nama ter-parse + skill + skor + package; baris 2 = agent terpilih +
+  `laptopBridgeCalled`. Hanya nama aplikasi/package/skill — TIDAK PERNAH teks perintah mentah.
+  `runLocalLaunch` parameter baru `displayLabel`; urutan gate TIDAK berubah (ActionGate
+  deny-list → AppRegistry allowlist → `buildTool()` null → approval MODERATE → launch
+  terverifikasi). `KnownApps.kt` TIDAK diubah.
+
+### Bug 3 — Chat Persistence (P1, redesign database)
+- **Klaim BENAR ketiganya:** (A) chat punya TTL — `addChatMessage` menulis
+  `expiresAt = now + ttl*1000`, `purgeChat`: `DELETE FROM chat_message WHERE expiresAt <= :now`;
+  (B) New Chat memanggil `clearChat()` (`ChatHistoryScreen.kt:51`, `MobiusDrawer.kt:157`,
+  `HomeScreen.kt:451`) — menghapus SELURUH riwayat; (C) `ChatMessage` hanya
+  `id/role/text/createdAt/expiresAt`, tanpa sessionId.
+- **Perubahan `core/MemoryStore.kt` (DB v4 → v5):** entitas baru `ChatSession` (id UUID String,
+  title, createdAt, updatedAt); `ChatMessage` + `sessionId` (non-null), `turnId`/`taskId`
+  (nullable, identitas turn/task agar percakapan paralel tidak bercampur), index sessionId.
+  Retensi DIPISAH dari TTL memori: `addChatMessage` kini `expiresAt = Long.MAX_VALUE`,
+  `purgeChat()` DIHAPUS dari DAO + `purgeExpired()` (kini hanya memory + routing_log +
+  task_trail). API baru: `newChatSession()`, `openSession()`, `deleteSession()`,
+  `activeSessionId()`, `observeActiveSessionId()`, `observeSessions()`,
+  `observeSessionSummaries()` (sesi + jumlah pesan, updatedAt DESC), `observeChatMessages(sessionId)`.
+  Pemanggil lama tetap kompilabel (`addChatMessage(role, text, turnId?, taskId?)`,
+  `observeChatMessages()` tanpa argumen → sesi aktif via `flatMapLatest`). Pesan user pertama
+  memberi judul sesi (dipotong 40 karakter). Ordering pesan createdAt ASC, id ASC.
+  `clearChat()` kini hanya wipe penuh untuk `clearAll()` di Settings (juga diperbaiki agar
+  ikut menghapus `chat_session`).
+- **Migrasi `MIGRATION_4_5` (terdaftar, version = 5):** `CREATE TABLE chat_session`; `ALTER TABLE
+  chat_message ADD COLUMN sessionId TEXT NOT NULL DEFAULT ''` (+ turnId/taskId nullable) +
+  index. Semua chat lama dipertahankan: bila ada baris, dibuat SATU sesi legacy (id `"legacy"`,
+  judul `"Percakapan lama"`, createdAt tertua, updatedAt terbaru), semua baris
+  `UPDATE sessionId = 'legacy'`. TIDAK ADA `DROP TABLE chat_message`, tidak ada baris dihapus,
+  tidak ada `fallbackToDestructiveMigration`/`createFromAsset` di konfigurasi.
+- **Perubahan `ui/ChatHistoryScreen.kt` (ditulis ulang):** daftar sesi (judul, jumlah pesan,
+  waktu, terbaru dulu); ketuk sesi → buka isinya (`ChatHistoryView` dipakai ulang); New Chat
+  memanggil `newChatSession()` (daftar + detail); hapus per sesi dengan dialog konfirmasi
+  (`AlertDialog`). Dua call site New Chat di luar file agen diperbaiki koordinator:
+  `MobiusDrawer.kt:157` + `HomeScreen.kt:451` `clearChat()` → `newChatSession()`.
+- **Strings baru `ui/MobiusStrings.kt`:** `PanelStrings` 22 → 24 (`chatSessionFallback`,
+  `chatDeleteSessionConfirm`), `HistoryStrings` 9 → 10 (`histMessageCount`).
+
+### P2 — Performance & Security
+- **ChatHistoryView (klaim BENAR):** `Column` + `verticalScroll` + `messages.forEach`
+  (seluruh riwayat di-compose sekaligus) + `LaunchedEffect(messages.size)` selalu paksa
+  scroll ke bawah. Perbaiki: `LazyColumn(reverseLayout = true)` + `items(display, key = id)`;
+  pagination in-memory 50 pesan/halaman (`CHAT_PAGE_SIZE = 50`, ekor sesi dulu, halaman lama
+  dimuat saat scroll ke atas; ambang dari `layoutInfo.totalItemsCount`, bukan list yang
+  di-capture — bug stale-capture ditemukan + diperbaiki saat pengerjaan). Auto-scroll HANYA
+  bila sudah di bawah ATAU pesan baru adalah pesan pengguna sendiri; bila tidak, posisi baca
+  dibiarkan + chip "Pesan baru ↓" (`FilledTonalButton`) → `scrollToItem(0)`. Perubahan visual
+  yang disengaja: riwayat pendek kini menempel di BAWAH panel (ala WhatsApp).
+  Tanda tangan fungsi + caller tidak berubah; tidak perlu query baru di MemoryStore.
+- **MobiusStrings regression check (klaim SEPARUH SALAH):** tidak ada konstruktor yang
+  melewati 25 — dan ternyata TIDAK ADA yang mencapai 25: maks 24 (`SettingsStrings`,
+  `PanelStrings`), lalu `GatewayStrings`/`ApprovalStrings` 23, `MobiusStrings` 23.
+  Unit test baru `app/src/test/.../MobiusStringsParamCountTest.kt` (refleksi Java, tanpa
+  kotlin-reflect/Robolectric): memeriksa `MobiusStrings` + semua grup nested otomatis dari
+  `declaredFields`, konstruktor sintetis dikecualikan, assert ≤25. `build.gradle.kts` +
+  `testImplementation("junit:junit:4.13.2")`. Grup baru `ChatNavStrings(chatNewMessages)` +
+  field `chatNav` (untuk chip 3A) — sengaja grup baru, bukan tambah ke `PanelStrings` (sudah 24).
+  Jalankan: `gradle testDebugUnitTest --tests "com.mobius.ui.MobiusStringsParamCountTest"`.
+- **Bridge token (klaim BENAR):** `usesCleartextTraffic="true"` global + token plaintext di
+  DataStore biasa (`remote_gateway`, key `bridge_token`); log bersih (token tidak pernah di-log).
+  `networkSecurityConfig` domain-config SENGAJA TIDAK dibuat: host bridge diketik Tuan di
+  Settings (IP LAN arbitrer) sedangkan `domain-config` hanya cocok host literal — config statis
+  satu IP akan MEMUTUS pairing begitu laptop dapat IP DHCP berbeda. Sebagai ganti, scoping di
+  kode: `RemoteGateway.normalizeAddress()` kini menolak fail-closed alamat apa pun yang bukan
+  LAN host (`isLanHost()`: loopback, RFC1918, link-local, CGNAT 100.64/10, IPv6 ULA/link-local,
+  `.local`, hostname satu-label) — token tidak pernah dikirim ke host publik. Protokol v0.4.0,
+  approvalId, heartbeat, lease TIDAK berubah. `usesCleartextTraffic` tetap ada dengan komentar
+  panjang yang melarang "memperbaiki" dengan domain-config satu IP; traffic lain app sudah
+  HTTPS. Token TIDAK dipindah ke encrypted storage (residu disengaja): DataStore sudah
+  app-private + `allowBackup=false`; token bernilai rendah (LAN-only, bisa dicabut restart
+  bridge + token baru); migrasi Keystore berisiko merusak pairing yang sudah jalan — bila
+  nanti dipindah, `GoogleTokenStore.kt` adalah polanya (AES-GCM).
+
+### Insiden build (diperbaiki koordinator, bukan agen)
+1. **Kotlin `$` dalam format string (2 error pertama):** string baru agen chat
+   `"%1$d pesan"` / `"Percakapan %1$s"` tidak terkompilasi — `$d`/`$s` dibaca Kotlin sebagai
+   string template (Unresolved reference 'd'/'s'). Perbaiki: escape `\$` di keempat string
+   (`"%1\$d pesan"`, `"Percakapan %1\$s"`, + versi EN) — pola yang sama sudah dipakai
+   string lama di file ini (mis. `a11yOffMsg`). Penggunaan `.format()` di
+   `ChatHistoryScreen.kt:41,143` tetap benar (runtime menghasilkan `%1$s` literal).
+2. **Unit test `maxOf` pada koleksi kosong (NoSuchElementException):** field `$stable`
+   (int, dari compiler Compose) ikut teriterasi `declaredFields` — tipe primitif tidak punya
+   konstruktor. Perbaiki test: lewati field primitif/array + `maxOfOrNull ?: 0`.
+   (Catatan: agen workstream 3 menghitung maks 24 dengan tiga metode independen — hitungan
+   itu BENAR; yang salah hanya logika iterasi test-nya.)
+
+### Verifikasi build
+- `assembleDebug` BUILD SUCCESSFUL (0 error). `testDebugUnitTest`
+  `MobiusStringsParamCountTest`: 1 test, 0 failures. Hitungan parameter tercetak di laporan
+  test: maks 24 (PanelStrings, SettingsStrings), MobiusStrings 23.
+- Grep marker (semua lolos): `MATCH_DEFAULT_ONLY` 0 di jalur scan; `ScreenNode` 10 field;
+  `take(10)`/`take(500)` hilang dari jalur readScreen; `AccessibilityConnection` StateFlow +
+  `MobiusA11y` + hook ON_RESUME `HomeScreen.kt:267`; `OPEN_VERB_REGEX` memuat `bukain`;
+  `hasLaptopMarker` + `LAPTOP_WORD_REGEX`; `resolvePackageFromScan` di jalur lokal
+  (`Orchestrator.kt:516`); `MIGRATION_4_5` + `version = 5`; `DELETE ... WHERE expiresAt` 0;
+  `clearChat()` tidak lagi dipanggil dari UI; `LazyColumn` + `CHAT_PAGE_SIZE`;
+  `isLanHost`; `gwApprovalIdMissing` + `DEFAULT_POLL_TIMEOUT_MS = 120_000L` (approval fix
+  12:15 utuh).
+- APK: `~/workspace/your_files/mobius-debug-v8.2.apk`, 61.853.889 byte,
+  SHA-256 `0c7a3ad33f2315a535f2fdaf66cfb0a8698b09ec30d6078cd2ea305a745ed3fd`,
+  sertifikat SHA-256 `fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e`
+  (keystore permanen, cocok). Izin tetap 13 (SET_ALARM ada). Dex di APK memuat semua marker:
+  MobiusRouting, MobiusA11y, ChatSession, ScreenNode, "Percakapan lama", "Pesan baru",
+  resolvePackageFromScan, AccessibilityConnection, a11yRecoveryMsg, isLanHost.
+  Instal sebagai UPDATE, jangan uninstall. versionName/versionCode tidak diubah (0.1.0/1,
+  sama seperti semua versi sebelumnya — penomoran v8.2 ada di nama file + log ini).
+- TIDAK ada emulator di sini — semua item perangkat di bawah ini butuh tes Tuan.
+
+### QA checklist ChatGPT (12 item) — status
+1. Accessibility tetap terdeteksi setelah kembali dari Settings / disconnect-reconnect — BUTUH TES HP (logcat `MobiusA11y`).
+2. "buka YouTube" membuka YouTube di HP, bukan laptop — BUTUH TES HP (logcat `MobiusRouting`: `parse=LOCAL:com.google.android.youtube ... laptopBridgeCalled=false`).
+3. "buka Brave" + aplikasi lain mengikuti registry dinamis — BUTUH TES HP.
+4. "buka YouTube di laptop" tetap bridge laptop — BUTUH TES HP (`parse=NOT_LOCAL ... agent=Skill:laptop_browser_open laptopBridgeCalled=true`).
+5. Daftar aplikasi menampilkan launcher apps terpasang, bukan hanya KnownApps — BUTUH TES HP (Settings → Aplikasi yang diizinkan → Scan ulang, bandingkan dengan drawer).
+6. Screen Reader mengirim >10 elemen relevan ke PlanningAgent — BUTUH TES HP (log/prompt memuat header "Layar: N elemen (S ditampilkan, B terpotong)").
+7. Elemen yang hanya punya contentDescription tetap dapat ditemukan + diketuk — BUTUH TES HP.
+8. Chat bertahan setelah force-stop + restart HP — BUTUH TES HP.
+9. New Chat membuat sesi baru tanpa menghapus percakapan lama — BUTUH TES HP (paling penting: update v8.1→v8.2, semua chat lama harus ada dalam sesi "Percakapan lama").
+10. Chat tetap tersedia melewati TTL memori — BUTUH TES HP (ubah setting TTL, chat tidak boleh hilang).
+11. Migrasi database tidak menghilangkan data versi sebelumnya — BUTUH TES HP (sama dengan 9; risiko kecil: pemeriksaan skema Room atas `DEFAULT ''` kolom sessionId — bila Room menolak, solusinya migrasi copy-rename, BUKAN destructive migration).
+12. Riwayat panjang bisa dibuka + discroll tanpa memuat seluruh pesan sekaligus — BUTUH TES HP (scroll ke atas memuat halaman lama; chip "Pesan baru ↓" saat membaca di atas).
+
+---
+
+## v8.3 — 26 Nov 2026 (koordinator + 4 builder; audit Claude atas v8.1 + verifikasi Muse atas v8.2)
+
+Tujuan: diagnosis kematian proses (crash vs MIUI) + perbaikan routing "buka app" + teks alarm.
+Perintah pemicu: "coba buka app YouTube" mematikan seluruh proses (bubble ikut hilang).
+
+### 1. Routing "buka app" (Orchestrator.kt, RoutingTrace.kt)
+- `parseLocalLaunch`: loop hapus awalan berulang atas `LEADING_FILLERS = ["coba", "tolong", "bantu"]`
+  (sebelumnya hanya "tolong"). Penanda laptop (`hasLaptopMarker`) tetap dicek setelah strip
+  filler dan sebelum regex — tetap menang.
+- `normalizeOpenName`: `.removePrefix("aplikasi ").removePrefix("app ").removePrefix("apk ")`
+  (sebelumnya hanya "aplikasi ").
+- `RoutingTrace.isOpenCommand`: strip awalan filler yang sama sebelum cek `startsWith`, supaya
+  "coba buka ..." tercatat di trace Logcat `MobiusRouting`.
+- `OPEN_VERB_REGEX` tidak diubah (`^(bukakan|bukain|buka+|open)\s+(.+)$`).
+- Verifikasi parse (simulasi logika Kotlin, tanpa PackageManager): "coba buka app YouTube" ->
+  Launch YouTube; "buka YouTube" -> Launch; "tolong bukain wa" -> Launch WhatsApp;
+  "buka YouTube di laptop" -> NotLocal (ke bridge). Scan PackageManager tetap butuh HP.
+
+### 2. Teks alarm (Tool.kt:524)
+- Lama: "Tidak bisa memasang alarm: izin SET_ALARM belum aktif — install ulang APK v8.1."
+- Baru: "Tidak bisa memasang alarm: izin SET_ALARM belum aktif. Buka Pengaturan > Aplikasi >
+  MOBIUS > Izin dan aktifkan, lalu coba lagi." String ini ID-only (inline, bukan pola
+  bilingual MobiusStrings). Logika alarm tidak diubah.
+
+### 3. ExitInfo di startup (BARU: core/ProcessExitInfo.kt; MainActivity.kt; LogScreen.kt)
+- `ProcessExitInfo.readLastExit(context)`: `ActivityManager.getHistoricalProcessExitReasons()`
+  (API 30+, guard SDK, runCatching), dibatasi ke paket MOBIUS, entri terbaru via maxByOrNull.
+  Pemetaan 12 reason code ke teks ID/EN (REASON_CRASH, REASON_LOW_MEMORY, REASON_USER_REQUESTED,
+  REASON_OTHER, ANR, INITIALIZATION_FAILURE, PERMISSION_CHANGE, EXCESSIVE_RESOURCE_USAGE,
+  SIGNALED, DEPENDENCY_DIED, EXIT_SELF, FREEZER + fallback "kode N"). Timestamp + nama proses
+  ikut ditampilkan. Logcat tag `MobiusExitInfo`.
+- Dipanggil sekali di awal `MainActivity.onCreate` (sebelum `GoogleAuth.init`); hasil disimpan
+  di memori (`@Volatile var lastExit`); LogScreen membaca dari memori (baca ulang sendiri bila null).
+- Kartu teratas di LogScreen (di atas "Jejak langkah tugas"), merah bila CRASH/LOW_MEMORY, biru
+  untuk lainnya; bila data kosong kartu tetap tampil: "Tidak ada catatan kematian proses sebelumnya."
+  Teks ID/EN dibawa di helper (tidak masuk katalog MobiusStrings — refactor kecil bila perlu).
+  Read-only, tidak mengubah perilaku lain.
+
+### 4. Penangkap crash (BARU: core/CrashReporter.kt, core/CrashReporterTest.kt; MobiusApp.kt; Orchestrator.kt:188)
+- `MobiusApp` ternyata SUDAH ADA (terdaftar di manifest sebagai `.MobiusApp`) — tidak dibuat baru.
+- `MobiusApp.onCreate`: `CrashReporter.installUncaughtHandler(this)` sebagai baris pertama.
+- `CrashReporter`: tulis stack trace + timestamp ke file app-private `filesDir/crash-last.txt`
+  (TIMPA — selalu crash terbaru saja), lalu teruskan ke handler lama. Semua tulis runCatching.
+- `Orchestrator.workerScope` kini `CoroutineScope(SupervisorJob() + Dispatchers.Default +
+  CrashReporter.coroutineHandler(context))` — handler yang sama, file yang sama, source "coroutine".
+- File crash membedakan crash kode (file terisi) vs MIUI/low-memory killer (file kosong/tak berubah).
+- Unit test `CrashReporterTest`: 6 test, 0 failures (tulis file, timpa, tidak pernah melempar,
+  install jadi default handler, teruskan ke handler lama, coroutine handler menulis file).
+  Overload `Context` tidak diuji (thin wrapper); pemasangan di onCreate hanya terbukti via review.
+
+### 5. Hardening walk() (ScreenReader.kt; Orchestrator.kt:240)
+- `walk()` kini `walk(node, budget, depth: Int = 0, visit)` dengan `MAX_WALK_DEPTH = 60`:
+  node di batas kedalaman tetap di-visit, anaknya tidak ditelusuri. Keempat pemanggil tidak berubah.
+- `catch (e: Throwable)` ditambahkan SETELAH `catch (e: Exception)` di blok `workerScope.launch`,
+  meniru persis hasil gagal cabang Exception (`TaskOutcome(false, "Something went wrong: …")`).
+  `CancellationException` tetap ditangkap cabang pertama — pembatalan tidak ditelan.
+- INSIDEN PERBAIKAN (koordinator): builder hardening semula meletakkan `depth` SETELAH parameter
+  lambda `visit`, sehingga trailing lambda di 4 call site gagal resolve (25 error compile).
+  Diperbaiki dengan memindah `depth` sebelum `visit`; build hijau setelahnya.
+
+### Versi
+- `app/build.gradle.kts`: versionCode 1 -> 2, versionName "0.1.0" -> "8.3". CATATAN: gradle
+  ternyata masih 0.1.0/1 selama ini — label v8.1/v8.2 hanya ada di komentar kode + nama file,
+  bukan di gradle. Mulai v8.3, versionName gradle = nomor versi rilis.
+
+### Verifikasi build
+- `assembleDebug` BUILD SUCCESSFUL (0 error, 50 dtk, Gradle 8.9 cache). `testDebugUnitTest`
+  BUILD SUCCESSFUL: `CrashReporterTest` 6 test 0 failures; `MobiusStringsParamCountTest`
+  1 test 0 failures. Total 7 test, 0 failures, 0 errors.
+- APK: `~/workspace/your_files/mobius-debug-v8.3.apk`, 61.853.889 byte,
+  SHA-256 `3a2ffd69ebef91e9ed992a31f8a72b7e17b3edf63ab9c492d127eeb05d60baa0`,
+  sertifikat SHA-256 `fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e`
+  (keystore permanen, cocok). `aapt2 dump badging`: versionCode 2, versionName 8.3.
+  Dex di APK memuat semua marker: ProcessExitInfo, CrashReporter, LEADING_FILLERS,
+  MobiusExitInfo, crash-last, MAX_WALK_DEPTH. Instal sebagai UPDATE, jangan uninstall.
+- TIDAK ada emulator di sini — semua item perangkat di bawah ini butuh tes Tuan.
+
+### Yang masih butuh tes perangkat (Tuan)
+1. EXITINFO (paling penting): instal v8.3 sebagai update -> buka aplikasi -> buka layar Log ->
+   kartu teratas menampilkan alasan kematian proses TERAKHIR (dari v8.2): bila "Crash aplikasi"
+   berarti crash kode; bila "memori rendah" berarti low-memory killer; bila "Dihentikan oleh
+   pengguna" berarti swipe/force-stop. Setelah itu, ulangi perintah "buka YouTube": bila aplikasi
+   mati lagi, buka Log dan catat alasan yang baru.
+2. ROUTING: "coba buka app YouTube" harus membuka YouTube di HP (bukan laptop); "buka YouTube
+   di laptop" harus tetap ke bridge (logcat `MobiusRouting`: `parse=NOT_LOCAL`).
+3. ALARM: perintah set alarm kini menampilkan pesan izin baru (bukan "install ulang APK v8.1");
+   eksekusi alarm tetap menunggu izin SET_ALARM di Pengaturan (isu MIUI terpisah).
+4. CRASH FILE: `crash-last.txt` hanya terisi bila ada crash kode sungguhan — tidak ada cara
+   memicu tanpa crash; bila proses mati tapi file kosong/tidak berubah, itu bukti dibunuh sistem.
+5. Aksesibilitas tetap mati setelah satu perintah atau tidak — amati apakah pola v8.2 berulang;
+   bila ya, alasan ExitInfo di Log adalah buktinya (bukan tebakan).
+
+## v8.4 — 26 Nov 2026 (19:2x WIB) — TAMPILKAN crash-last.txt DI LAYAR LOG
+Tujuan: v8.3 crash 2x setelah instal (19:11:00, 19:14:30, keduanya ExitInfo REASON_CRASH) dan CrashReporter sudah menulis jejak ke filesDir/crash-last.txt — tapi tidak ada cara membaca file itu dari HP. v8.4 hanya menampilkan file itu di layar Log; TIDAK memperbaiki penyebab crash (penyebab baru bisa dicari setelah jejaknya terbaca).
+- CrashReporter.kt: +readLastCrash(file: File): String? (runCatching; null bila file tidak ada / tidak bisa dibaca / isi blank) + overload readLastCrash(context). KDoc "v8.4 — PEMBACA JEJAK CRASH".
+- LogScreen.kt: kartu baru DI BAWAH kartu ExitInfo, judul bilingual "Jejak crash terakhir (crash-last.txt)" / "Last crash trace (crash-last.txt)". Isi lengkap dalam blok monospace (FontFamily.Monospace, bodySmall) di Box heightIn(max 420.dp) + verticalScroll — teks utuh, bisa di-screenshot per bagian. Bila null: "Tidak ada jejak crash tersimpan — bila proses mati tanpa file ini, penyebabnya native crash atau dibunuh sistem." / EN setara. Dibaca sekali saat layar dibuka (remember + runCatching lapis kedua). Kartu ExitInfo tidak diubah; perilaku lain tidak diubah; tanpa dependensi baru.
+- CrashReporterTest.kt: +4 test readLastCrash (round-trip via writeCrashReport; isi dummy persis; file tidak ada → null; file kosong/blank → null). Total test: 11 (6 CrashReporter lama + 4 baru + 1 MobiusStringsParamCount).
+- Version: 8.4 / versionCode 3.
+- PENTING buat Tuan: instal sebagai UPDATE, jangan uninstall — uninstall menghapus filesDir/crash-last.txt beserta jejak crash 19:11/19:14!
+
+## v8.5 — 26 Nov 2026 (19:2x WIB) — PERBAIKI BadTokenException + TEKS JEJAK CRASH BISA DISALIN
+Penyebab crash TERBUKTI dari jejak v8.4 (HP Tuan, 19:21:31, thread main): `WindowManager$BadTokenException: Unable to add window -- token null is not valid; is your activity running?` di `Dialog.show()` dari Compose `AndroidDialog` saat komposisi AWAL. Panel bubble di-host BubbleService (Service, bukan Activity) dan menampilkan ApprovalDialog — Service tidak punya window token Activity, jadi Dialog apa pun di komposisi itu PASTI crash. Pemicu: panel terbuka dalam state StepConfirmGrant (BubbleService.kt:421). Jejak lengkap: ~/workspace/your_files/jejak-crash-mobius-2026-11-26-1921.txt. Crash 19:11/19:14 kemungkinan penyebab sama, tapi TIDAK terbukti (tidak ada jejak saat itu).
+- ApprovalCard.kt: konten ApprovalDialog diekstrak ke `ApprovalTitleContent` + `ApprovalBodyContent` (tanpa duplikasi); BARU `ApprovalInlineCard(request, onDecision)` — isi yang sama persis (judul, badge tier, deskripsi, pendingActions, hint, pilihan grant ONCE/CHAT/FOREVER, tombol Setuju/Tolak) sebagai konten biasa TANPA AlertDialog; SENSITIVE tetap dipaksa turun dari FOREVER ke CHAT. ApprovalDialog (Activity) tidak berubah perilakunya.
+- BubbleInput.kt: `PanelState.StepConfirmGrant` kini memanggil `ApprovalInlineCard`, bukan `ApprovalDialog`. Grep `Dialog` di bubble/: NOL pemakaian kode (hanya komentar).
+- HomeScreen.kt (defense-in-depth): `val activityResumed = LocalLifecycleOwner.current.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)` (baris 228; memakai `androidx.compose.ui.platform.LocalLifecycleOwner` yang sudah diimpor — lifecycle-runtime-compose TIDAK ditambah sebagai dependensi baru); keempat dialog (pendingConfirm, pendingPlan, pendingStep, pendingAttachConfirm) hanya tampil bila `activityResumed`.
+- LogScreen.kt (keluhan Tuan 19:22 — teks jejak crash tidak bisa disalin): teks crash-last.txt dibungkus `SelectionContainer` DI DALAM Box scroll; tombol "Salin"/"Copy" menyalin SELURUH isi via LocalClipboardManager + Toast konfirmasi ("Jejak crash disalin"/"Crash trace copied"); tombol "Bagikan"/"Share" via ACTION_SEND text/plain. Kedua tombol hanya tampil bila lastCrash != null. Tidak ada string baru di MobiusStrings (literal inline ID/EN).
+- Version: 8.5 / versionCode 4.
+- PENTING buat Tuan: instal sebagai UPDATE, jangan uninstall — uninstall menghapus filesDir/crash-last.txt!
+
+## v8.6 — 26 Nov 2026 (19:3x WIB) — EARLY-STOP PLANNING LOOP + ROUTING "BUKA <APP> <LANJUTAN>"
+Bug dari HP Tuan (19:32-19:33 WIB, v8.5): perintah buka WhatsApp — WA SUDAH TERBUKA, tapi status bubble tetap "Planning step 2/15..." dan loop terus muter. Dua penyebab, dua perbaikan:
+- (1) PlanningAgent tidak pernah berhenti sendiri setelah tujuan tercapai: loop hanya berhenti bila LLM bilang done, atau cap 15 langkah / timeout 5 menit / 3 gagal beruntun. Begitu launchApp berhasil, loop tetap tanya LLM lagi — dan LLM bisa terus memilih tool lain. Setiap step = 1 panggilan AI (mahal).
+- (2) Routing: TIDAK ADA bypass di entry point (bubble dan Home melewati jalur yang sama; pengecekan lokal adalah hal pertama di executeSingle). Celahnya di dalam parseLocalLaunch: nama aplikasi harus sama dengan SELURUH sisa perintah — "buka wa kirim pesan ke Moko" gagal resolve (alias hanya cocok bila sisa persis "wa") -> NotLocal -> PlanningAgent. Jadi perintah Tuan hampir pasti bukan "buka wa" persis, melainkan "buka wa" + kata lanjutan (teks persis tidak terlihat di screenshot).
+- BARU agent/GoalChecker.kt (pure Kotlin, tanpa dependensi Android): pureOpenAppTarget(text) — pola [filler] + kata kerja buka + nama aplikasi dikenal + [filler]; alias wa/yt/ig, nama 2 kata didahulukan ("google calendar"); null untuk tugas multi-langkah ("buka whatsapp dan kirim pesan ke moko"). isOpenAppGoalAchieved(...) — true hanya bila tugas murni buka-app DAN step yang baru sukses adalah launchApp paket target DAN paket target masih foreground (re-check independen via reader.currentPackage()).
+- PlanningAgent.kt: (a) pre-loop — bila target sudah foreground sebelum loop jalan, langsung AgentResult(true, "WhatsApp sudah terbuka."), NOL panggilan AI; (b) post-step — setelah tiap tool sukses, bila isOpenAppGoalAchieved true, langsung berhenti dengan sukses sebelum prompt LLM berikutnya. Cap 15 langkah, timeout 5 menit, 3 gagal beruntun, guard v8.1, ActionGate, code-agent TIDAK berubah. Pesan sukses mengikuti bahasa tugas (ID/EN) via KnownApps.displayName().
+- Orchestrator.kt: BARU LocalLaunchParse.LaunchAndContinue + resolveLocalLaunchPrefix — bila nama-penuh tidak resolve, coba awalan kata terpanjang sebagai nama aplikasi (alias + semua aplikasi terinstal, satu scan PackageManager dipakai ulang; resolveLocalApp(name, apps) kini murni tanpa I/O); awalan hanya diterima bila sisa perintah diawali kata kerja aksi (FOLLOWUP_VERBS: kirim/balas/cari/putar/buka/cek/ketik/telepon/unduh/dll, boleh didahului satu kata penyambung terus/lalu/kemudian) — "buka jam 7" dan "buka wa moko" tetap jalur lama. executeSingle: buka aplikasi dulu lewat runLocalLaunch yang sama (gate + approval + launch terverifikasi); bila launch gagal/ditolak, sisanya TIDAK dijalankan; lalu sisa perintah di-routing normal (allowOrchestration=false); pesan digabung "Membuka WhatsApp.\n<hasil sisa>"; trace RoutingTrace mencatat LOCAL:<package>. Bonus: "buka youtube cari video" tidak lagi menelan "cari video" diam-diam.
+- GoalCheckerTest.kt: 15 unit test (9+ varian perintah buka + 6 kasus fail-closed isOpenAppGoalAchieved). Total test: 26 (15 GoalChecker + 10 CrashReporter + 1 MobiusStringsParamCount).
+- Version: 8.6 / versionCode 5.
+- PENTING buat Tuan: instal sebagai UPDATE, jangan uninstall — uninstall menghapus filesDir/crash-last.txt!
+- Yang masih butuh tes perangkat: "buka wa" -> WA terbuka dan status planning BERHENTI (tidak muter sampai 15 langkah); "buka wa kirim pesan ke Moko" -> WA terbuka lokal lalu sisa perintah di-routing normal; perintah multi-langkah yang sah tetap jalan sampai selesai.
+
+## v8.7 — 27 Nov 2026 (11:1x WIB) — TOS INGGRIS HALAMAN DEPAN + PERBAIKI BACA HALAMAN + ALARM LEWAT UI JAM + TEKS BALASAN BUBBLE SELALU TERANG
+Perintah Tuan 27 Nov 11:12 ("jadikan v8.7 sekalian update ini semua") + 11:14 (bug teks hitam bubble). Empat perubahan:
+- (1) TOS Inggris halaman depan: BARU ui/TosText.kt (SHORT + FULL verbatim dari draf Inggris yang disetujui Tuan; sengaja TIDAK di MobiusStrings — 282 parameter ctor, risiko ART-verifier) + ui/TosScreen.kt (TOS singkat dulu, toggle "Read full terms", tombol "Agree and Continue", semua warna eksplisit onSurface). PermissionManager.kt: kunci DataStore TOS_ACCEPTED + flow tosAccepted + setTosAccepted(). MainActivity MobiusRoot: gate TOS dulu -> onboarding izin -> MainTabs; tidak ada layar izin yang bisa dicapai sebelum TOS disetujui. Inti: aplikasi sensitif, SEMUA tanggung jawab sepenuhnya di pengguna. TosTextTest: 3 test (SHORT berisi "YOUR FULL RESPONSIBILITY"/"sensitive app"/approval; FULL berisi 7 seksi + klausul developer tidak bertanggung jawab).
+- (2) Perbaiki bug baca halaman: root cause TERBUKTI dari kode — jalur lama readScreen ambil N teks pertama urutan tree (cap 500 node / 200 teks): di halaman web nyata, teks pertama adalah chrome browser + header/nav situs, isi artikel ada di luar cap, jadi AI "meringkas" label navigasi. Jalur enriched (snapshotText -> compressForAi) bias sebaliknya: node clickable/editable diranking dulu, budget 4000 char habis oleh link nav, paragraf artikel terpotong. BARU accessibility/DocumentText.kt: simpan teks >= 40 char (MIN_PARAGRAPH_CHARS) — isi adalah teks PANJANG, chrome/nav adalah label PENDEK; bila hasil long-form < 50 char, fallback ke semua teks (perilaku lama untuk layar chat/list). ScreenReader.kt: BARU readDocument(pkg, maxChars=8000) (budget node 10x = 5000, 1000 teks) + helper collectTexts(); readScreen kini delegasi dengan cap lama — perilaku dipertahankan. AgentFactory SummarizePageAgent: pakai readDocument(pkg, FileExtractor.MAX_CHARS); konstanta READ_LIMIT dihapus; jalur gagal-jujur tidak berubah (MIN_READABLE_CHARS=50). DocumentTextTest: 7 test (paragraf menang atas chrome/nav, headline dipertahankan, dedup, fallback teks-pendek, input kosong, potong batas maxChars).
+- (3) Alarm full-takeover lewat UI aplikasi Jam: contoh Tuan "aku mau tidur, sebelum nutup hp akses alarm, set jam x" -> kartu persetujuan -> MOBIUS ambil alih layar -> set jam -> lapor. Intent lama ACTION_SET_ALARM (EXTRA_SKIP_UI=true) TIDAK TERBUKTI di MIUI Tuan (SET_ALARM ada di manifest, alarm belum pernah terbukti benar-benar terpasang). BARU Tool.setAlarmUi(packageName, hour, minute, message): validasi jam -> cek AppRegistry paket Jam -> launchApp (foreground terverifikasi) -> tunggu stabil -> ketuk kontrol tambah alarm (label "Add alarm"/"Tambah alarm"/"Add"/"Tambah" contains, lalu view-id add/fab, lalu tombol "+") -> isi field jam/menit yang bisa diedit di time picker (view-id hour/minute dulu, kalau tidak ada field editable pertama/kedua; node dicari ulang sebelum field menit karena setText bisa membuat node basi) -> ketuk Simpan ("OK"/"Save"/"Simpan"/"Selesai"/"Done"/"Setel", exact) -> READ-BACK: jam harus muncul sebagai teks di daftar alarm, kalau tidak UNVERIFIED (tidak pernah klaim sukses tanpa read-back). Label alarm diterima tapi TIDAK diisi via UI (kolom label beda tiap OEM); hanya jam yang diverifikasi. Setiap langkah yang gagal -> gagal jujur "atur manual di aplikasi Jam". Tidak pernah retry (skill maxRetries=0 — tanpa alarm ganda). BARU AlarmTimeCandidates.forTime (kandidat 24j + 12j, mis. 7:00 -> ["07:00","7:00"]); setAlarm lama di-refactor memakai helper ini. SkillRunner.callTool: dispatch "setAlarmUi" (pola parseClockNumber sama seperti setAlarm); cek registry diperluas; Verification.MUTATING_TOOLS += "setAlarmUi" (done-gate menuntut VERIFIED). assets/skills/alarm_set.json: tool setAlarmUi, timeoutMs 30000 -> 60000, pemicu/param/maxRetries=0 sama, deskripsi mencatat jalur UI + blok intent MIUI. Primitif intent setAlarm lama DIPERTAHANKAN (tidak dipakai skill mana pun; harmless). Approval gate: kartu rencana skill (confirmPlan, menampilkan step ter-resolve mis. "setAlarmUi 07:00" SEBELUM apa pun jalan) ADALAH gate-nya — tanpa prompt kedua per-step, jadi alur demo = satu kartu persetujuan lalu takeover. Step TIDAK ditandai risk="irreversible" (itu akan double-prompt). AlarmTimeTest: 5 test (format kandidat termasuk tengah malam 00:30->["00:30","12:30"], noon collapse). AlarmSkillJsonTest: 4 test (parse alarm_set.json bundel: tool=setAlarmUi, package=com.android.deskclock, maxRetries=0, pemicu/param, setAlarmUi di MUTATING_TOOLS).
+- (4) Bug teks balasan bubble hitam: gejala Tuan 27 Nov 11:14 — kadang balasan di bubble tampil HITAM, tidak terbaca di latar gelap. Root cause TERBUKTI dari bytecode AAR Material3 1.3.1 (javap di /tmp/m3check): ColorScheme.contentColorFor mengembalikan Color.Unspecified untuk warna apa pun yang bukan warna scheme persis; MaterialTheme 1.3.1 TIDAK menyediakan LocalContentColor (hanya LocalColorScheme/Indication/RippleTheme/Shapes/TextSelectionColors/Typography), jadi Text() polos jatuh ke default Compose HITAM. Panel bubble Surface memakai surface.copy(alpha=0.75f) -> bukan warna scheme -> contentColorFor Unspecified -> Surface menyediakan LocalContentColor=Unspecified -> Text polos jadi hitam. Sama untuk chip status (alpha 0.93f). Hotfix v8.1 bug-1 hanya menambal tree Activity; komposisi overlay BubbleService tidak pernah dapat provider itu. Makanya "kadang": balasan pendek -> chip status (onSurface eksplisit, terbaca); balasan panjang -> PanelState.Result (tanpa warna, hitam); bubble chat history agen sudah eksplisit onSurface (terbaca); teks plan/confirm/step-confirm tanpa warna (hitam). Teori 26 Nov (MIUI force-dark via tema XML) SUDAH diperbaiki di layer tema: values/themes.xml DAN values-night/themes.xml sama-sama android:forceDarkAllowed=false. Perbaikan (defense in depth): MainActivity.MobiusTheme kini membungkus konten dengan CompositionLocalProvider(LocalContentColor provides onSurface) — memperbaiki semua tree MobiusTheme (Activity + kedua overlay); provider MainTabs lama kini redundan tapi harmless (dibiarkan). BubbleInput BubblePanel: provider yang sama DI DALAM Surface panel (Surface menimpa provider tema, jadi ini yang esensial); warna eksplisit onSurface pada: teks PanelState.Result, judul + draft ConfirmBody, judul/skill/steps PlanBody, judul/deskripsi/pertanyaan StepConfirmBody, listening + voiceHint InputBody. ChatHistoryView: onSurface eksplisit pada teks empty-state (bubble agen/pengguna sudah eksplisit). ApprovalCard: onSurface eksplisit pada judul persetujuan, deskripsi, baris "• action", judul remember (dipakai ApprovalDialog + ApprovalInlineCard di panel bubble). Sudah eksplisit sebelumnya (diverifikasi, tidak disentuh): teks chip status (onSurface), badge unread (onTertiary), tombol stop auto-scroll (White), bubble pengguna (White), teks bubble agen (onSurface), label "MOBIUS" (tertiary). BubbleReplyColorTest: 8 test — (a) tes mekanisme terhadap kelas Material3 asli: warna scheme persis -> onSurface; surface alpha 0.75/0.93 -> Color.Unspecified; (b) source-guard (tanpa Robolectric): MobiusTheme menyediakan provider; BubblePanel menyediakan provider; teks Result, judul plan, judul confirm, teks empty chat, deskripsi approval semuanya membawa color = onSurface eksplisit (baca file dari src/main/java/... atau app/src/main/java/..., gagal keras bila tidak ketemu).
+- Tes: full suite 53/53 LOLOS, 0 gagal (26 lama: 15 GoalChecker + 10 CrashReporter + 1 MobiusStringsParamCount; 27 baru: 7 DocumentText + 8 BubbleReplyColor + 4 AlarmSkillJson + 5 AlarmTime + 3 TosText). CATATAN: run pertama 53 tes, 3 gagal — ketiganya AlarmSkillJsonTest: parseSkill mengembalikan null karena di JVM unit test, org.json.JSONObject.optString adalah stub android.jar ("Method optString ... not mocked") dan parseSkill menelan exception -> null. BUKAN bug skill JSON/produksi (di HP org.json asli). Perbaikan: testImplementation("org.json:json:20240303") di app/build.gradle.kts — jar asli di classpath tes membayangi stub; runtime HP tidak berubah. Direproduksi dulu dengan Repro.java memakai transformed android.jar sebelum diperbaiki. Setelah itu full suite hijau.
+- Version: 8.7 / versionCode 6.
+- APK ~/workspace/your_files/mobius-debug-v8.7.apk, 61.890.753 byte, SHA-256 dd26427465ba4949e3e700b3fcdf371b197fcb399ff74956e5d45592c6f7b309, sertifikat SHA-256 fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e (cocok, keystore permanen). aapt2 dump badging: package com.mobius, versionCode 6, versionName 8.7. Dex di APK memuat marker: TosScreen 31, TosText 3, DocumentText 12, setAlarmUi 8, "YOUR FULL RESPONSIBILITY" 2, "Read full terms" 1, "Agree and Continue" 1; assets/skills/alarm_set.json berisi setAlarmUi. GitHub TIDAK di-push.
+- PENTING buat Tuan: instal sebagai UPDATE, jangan uninstall — uninstall menghapus filesDir/crash-last.txt!
+- Yang masih butuh tes perangkat (belum terbukti tanpa HP): (a) alarm UI — apakah time picker Jam MIUI Tuan memakai field editable (vs roda scroll); bila tidak, tool gagal jujur "atur manual di aplikasi Jam"; (b) baca halaman di halaman Chrome nyata; (c) warna balasan bubble secara visual; (d) alur first-run TOS -> onboarding -> Home (baru terverifikasi compile).
+
+## v8.8 — 27 Nov 2026 (17:01 WIB) — SETTINGS "MODELS": ADD MODEL + ENDPOINT LEBREL + TOMBOL ON/OFF PER MODEL
+Perintah Tuan 27 Nov 16:52 ("tambahkan add model ke app interface nya, terus kasih akses endpoint untuk lebrel. Nah disana juga kasih tombol on/off masing-masing model"). Freeze app dicabut untuk v8.8 atas perintah ini. Tiga perubahan:
+- (1) Seksi "Models" baru di Settings (ganti seksi OpenRouter v7.2): BARU ai/ModelProvider.kt — data class provider (id, displayName, endpoint, apiKey, model, enabled, builtin) + codec JSON (org.json) + seedDefaults + fallbackChain() murni. Daftar disimpan sebagai satu string JSON di DataStore (kunci model_providers_json). Entri bawaan: Gemini (built-in, akun Google, tanpa key), OpenRouter (endpoint https://openrouter.ai/api/v1/chat/completions, model default AppConfig.DEFAULT_OPENROUTER_MODEL), Lebrel (BARU, endpoint https://attested.lebrel.ai/v1/chat/completions, model default lebrel/deepseek-v4.1-flash-uncensored, key kosong — Tuan isi sendiri di HP). MIGRASI: key + model OpenRouter lama dari kunci DataStore v7.2 di-seed ke entri OpenRouter — key Tuan tidak hilang, tidak perlu diketik ulang. BARU ui/ModelsSettings.kt: ModelsSection + ModelProviderCard per entri (toggle Switch on/off per model, field key bertopeng, field model, field nama + endpoint untuk custom, tombol Hapus untuk custom) + form "Tambah model" (nama + endpoint + key + model; endpoint wajib https:// dan berakhiran /chat/completions). HAPUS ui/OpenRouterSettings.kt (OpenRouterSection); SettingsScreen.kt memanggil ModelsSection. Guard bug v7.7 dipertahankan: Save tidak pernah menimpa key tersimpan dengan draft kosong.
+- (2) Router fallback berurutan: BARU ai/OpenAiCompatibleAI.kt — client generik OpenAI-compatible (POST {model, messages}, Bearer key, baca choices[0].message.content; stdlib HttpURLConnection + org.json, tanpa dependensi baru; pesan error tidak pernah memuat key). OpenRouterAI.kt kini thin wrapper di atasnya (ENDPOINT + OPENROUTER_TIMEOUT_MS dipertahankan). AIRouter.kt: parameter openRouter diganti chatAi; saat Gemini cloud gagal, loop ModelProvider.fallbackChain(providers) — urutan tersimpan (OpenRouter → Lebrel → custom), lewati provider yang toggle OFF / tanpa key / tanpa endpoint (Gemini tidak masuk rantai karena sudah dicoba sebagai cloud); gagal satu provider -> log + lanjut ke berikutnya; semua gagal -> exception Gemini asli (pesan outcome v7.1 tidak berubah). Perilaku lama tetap sama bila semua toggle ON dan hanya OpenRouter punya key. MobiusApp.kt: AIRouter kini dibangun dengan OpenAiCompatibleAI(). PermissionManager.kt: flow modelProviders + get/set/update/add/remove/setEnabled; flow openRouterApiKey/openRouterModel kini derived view atas daftar (Home model sheet tidak berubah, tetap jalan); setter lama setOpenRouter* jadi shim yang mengupdate entri OpenRouter di daftar. core/MobiusStrings.kt: grup ModelsStrings baru (ID + EN, 20 string) — MobiusStringsParamCountTest tetap lolos.
+- (3) Keamanan: TIDAK ADA API key apa pun di kode/APK. Key hanya dimasukkan Tuan lewat Settings di HP; key tidak pernah di-log, tidak pernah masuk pesan/bubble. Dex APK diverifikasi: string "lebrel/deepseek-v4.1-flash-uncensored" 1, "attested.lebrel.ai" 1, "model_providers_json" 1; "OpenRouterSection" 0 (terhapus).
+- Tes: full suite 66/66 LOLOS, 0 gagal (53 lama + 13 baru ModelProvidersTest: urutan fallback OpenRouter→Lebrel→custom, Gemini tidak masuk rantai, provider OFF dilewati, key kosong dilewati, endpoint kosong dilewati, rantai kosong bila semua OFF/tanpa key, seed migrasi key+model lama, seed tanpa legacy pakai model default, codec JSON round-trip, decode JSON rusak -> null, label builtin pakai id / custom pakai nama). CATATAN: run pertama 14 tes target, 2 gagal — keduanya ekspektasi test yang salah (test mengira Lebrel seed punya key, padahal seed default Lebrel key kosong jadi benar dilewati rantai); kode produksi tidak diubah, ekspektasi test diperbaiki, lalu hijau. Pola sama seperti GoalCheckerTest: logika rantai diuji murni; loop AIRouter.generate dibuktikan dari diff, bukan unit test (butuh Context + CloudAI sungguhan).
+- Version: 8.8 / versionCode 7.
+- APK ~/workspace/your_files/mobius-debug-v8.8.apk, 61.923.521 byte, SHA-256 72e1c71c19ad616316c2dc059e77cecf3fb3415e1cbb17ef20ffe83a4f548da7, sertifikat SHA-256 fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e (cocok, keystore permanen). aapt2 dump badging: package com.mobius, versionCode 7, versionName 8.8. Dex di APK memuat marker: ModelProvider 435, OpenAiCompatibleAI 28, ModelsSection 67, fallbackChain 2, "lebrel/deepseek-v4.1-flash-uncensored" 1, "attested.lebrel.ai" 1, "model_providers_json" 1, "OpenRouterSection" 0. GitHub TIDAK di-push.
+- PENTING buat Tuan: instal sebagai UPDATE, jangan uninstall — uninstall menghapus filesDir/crash-last.txt! Setelah instal: Settings → Models → isi key Lebrel di kartu Lebrel (key sudah Tuan simpan di Muse; jangan tempel key OpenRouter ke kartu Lebrel — endpoint beda). Key OpenRouter lama Tuan tetap ada di kartu OpenRouter (termigrasi).
+- Yang masih butuh tes perangkat (belum terbukti tanpa HP): (a) tampilan seksi Models + toggle per model di HP; (b) Lebrel benar-benar dipakai saat Gemini gagal (butuh key Lebrel terisi + Gemini gagal); (c) tambah model custom end-to-end (tambah → isi key → dipakai sebagai fallback).
+
+## v8.9 — 27 Nov 2026 (17:32 WIB) — REVISI UI: SOFT CARD + SATU BAR INPUT + GLOW LOGO + DRAWER HITAM + RIWAYAT INLINE + TEKS BISA DI-COPY
+Perintah Tuan 27 Nov 17:25 (dari mockup yang dia setujui; revisi dari mockup pertama yang dia tolak "Gkcocok" 17:17 + screenshot drawer asli 17:23) + tambahan 17:26 (tiap tulisan bisa di-copy). Yang DITOLAK Tuan TIDAK dibangun: background patung, bubble hijau lumut/abu-abu, menu tekan-tahan Hapus/Salin/Balas.
+- (1) Soft card tanpa garis (layar utama): tema gelap jadi hitam pekat — ui/MainActivity.kt MobiusColors: background #050505, surface #141416, surfaceVariant #1C1C1F, surfaceContainer* abu-abu netral, outline #3A3A40, onSurface/onBackground #F5F5F5 (semua tint ungu di background hilang); aksen/gradient logo TIDAK berubah. Val baru MobiusBackground (#050505) + MobiusCard (#141416). HomeScreen QuickChip: OutlinedButton -> Surface(color=MobiusCard, RoundedCornerShape 16.dp, tanpa border).
+- (2) Satu bar bawah: HomeScreen — tombol panjang "Lampirkan file/foto" + tombol "Jalankan" DIHAPUS; diganti SATU Surface membulat 28.dp warna MobiusCard berisi [+] | BasicTextField (placeholder + ikon sparkle, keyboard Send) | Mic | Kirim (↑, lingkaran gradient, aktif bila teks tak kosong). [+] membuka sheet berisi "Lampirkan file/foto" (bila LOCAL_FILES ON) + 4 aksi cepat; Mic = VoiceInput.listenOnce seperti sebelumnya; Kirim = submitTask (menggantikan Jalankan). File terlampir + status + hasil tetap tampil di bawah bar.
+- (3) Radial glow tipis di belakang logo tengah (layar kosong): Box 220.dp dengan Brush.radialGradient biru-ungu alpha 0.18f -> 0.10f -> Transparent (maks 15–20% sesuai perintah; di mockup generator me-render lebih kuat, di build ini 0.18f).
+- (4) Drawer: ModalDrawerSheet drawerContainerColor MobiusBackground (#050505); jarak antar item 8.dp -> 4.dp; urutan baru Percakapan baru, Log, Pengaturan, pemisah, Bubble mengambang, Riwayat PALING BAWAH. BARU ui/DrawerModel.kt — fungsi murni drawerRows(historyExpanded, sessionIds) sebagai sumber tunggal urutan. Riwayat = NavigationDrawerItem expand/collapse (chevron berputar 180° saat dibuka); saat dibuka, entri sesi (observeSessionSummaries, terbaru dulu; judul via sessionDisplayTitle yang kini internal + "N pesan • tanggal") muncul inline di bawahnya; ketuk entri -> openSession + navigasi HOME (Home menampilkan percakapan itu). Baris "Riwayat percakapan" di bawah daftar -> layar Riwayat lengkap (tempat hapus sesi + detail), supaya layar itu tetap terjangkau — TANPA baris ini ChatHistoryScreen jadi tak bisa dibuka dari mana pun. Ikon tetap seperti aslinya (Log = ikon daftar, Riwayat = ikon jam).
+- (5) Teks bisa di-copy (tambahan Tuan 17:26, SelectionContainer — TANPA menu tekan-tahan): ChatHistoryView (teks pesan user + MOBIUS), BubbleInput (hasil Result, draft konfirmasi, langkah plan, deskripsi step), HomeScreen (teks hasil), LogScreen (kartu trail, routing, memori; crash trace sudah punya sejak v8.5), TosScreen (teks TOS singkat/panjang). TIDAK dibuat seleksi: judul/entri riwayat di baris yang bisa diklik (klik = buka percakapan; isinya bisa di-copy setelah dibuka) dan label tombol.
+- Tes: full suite 69/69 LOLOS, 0 gagal (66 lama + 3 baru DrawerModelTest: collapsed = Riwayat paling bawah setelah Bubble; expanded = entri sesi di bawah Riwayat sesuai urutan; expanded tanpa sesi = tanpa entri). CATATAN: run pertama 1 gagal — BubbleReplyColorTest anchor "is PanelState.Result -> Text(" tidak ketemu karena teks balasan kini dibungkus SelectionContainer; warna eksplisit onSurface tetap ada di dalam — ekspektasi test diperbaiki (anchor baru), kode produksi tidak diubah. Pola sama seperti v8.8.
+- Version: 8.9 / versionCode 8.
+- APK ~/workspace/your_files/mobius-debug-v8.9.apk, 61.939.905 byte, SHA-256 e3d4e343ce9e2aac9635c12299e6e46c21b51e5577aefc71d7d2b13b9be25713, sertifikat SHA-256 fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e (cocok, keystore permanen). aapt2 dump badging: package com.mobius, versionCode 8, versionName 8.9. apksigner verify v2+v3 true. Dex marker: DrawerModel 9, drawerRows 2, MobiusCard 2, MobiusBackground 2, SelectionContainer 90, HISTORY_ENTRY 1, BUBBLE_TOGGLE 1, MobiusDrawer 143, radialGradient 6, "leb_live_" 0 (tidak ada key di APK). GitHub TIDAK di-push.
+- PENTING buat Tuan: instal sebagai UPDATE, jangan uninstall — uninstall menghapus filesDir/crash-last.txt!
+- Yang masih butuh tes perangkat (belum terbukti tanpa HP): (a) tampilan bar input terpadu + glow logo + drawer hitam + Riwayat inline di HP; (b) ketuk entri riwayat membuka percakapan yang benar; (c) seleksi teks (tekan-lama) di bubble chat + log + TOS; (d) [+] membuka sheet lampiran + aksi cepat.
+
+## v9.0 — 27 Nov 2026 (18:50–19:2x WIB) — SKILL REGISTRY ("SLOT KOSONG") + EXPORT FILE + BAHASA INGGRIS DEFAULT + AKSI CHAT + BUBBLE TOMBOL STOP + TEMA TERANG
+Perintah Tuan 27 Nov 18:50 (scope gabungan A–E, hasil cek ke kode sudah diverifikasi sebelum build) + 18:56 (tambahan tema terang, "tidak berat") + 18:57 (koreksi: pilihan tema di DRAWER di bawah "Bubble mengambang", BUKAN di Settings). Yang DITOLAK Tuan TIDAK dibangun: background patung, bubble hijau lumut/abu-abu, menu tekan-tahan Hapus/Salin/Balas.
+- (A) Skill Registry — "slot kosong": BARU core/SkillValidator.kt (validasi draf skill: id lowercase_snake, nama, triggers tak kosong, tiap step.tool harus ada di SkillRunner.KNOWN_TOOLS, maxSteps 1–100, timeoutMs 1000–300000 — dicek dari nilai MENTAH JSON karena parseSkill() meng-clamp diam-diam; + skillToJson + buildSkillMd), core/SkillBuilder.kt (prompt builder agent + extractJson tahan ```json fence / prose), core/SkillFileLoader.kt (baca filesDir/skills/ flat .json/.md, tidak pernah throw). SkillRunner.kt: companion KNOWN_TOOLS (25 tool: 18 tool layar + 7 Google API — test menjaga kesetaraan dengan dispatch). SkillRegistry.kt: customDir() = filesDir/skills/, reload() (baca ulang assets + custom, tanpa restart/rebuild), saveCustomSkill() (validasi -> tulis <id>.json + <id>.md -> reload -> syncMetadataToDb), deleteCustomSkill() (custom saja, built-in tidak bisa dihapus), loadCustomDir() (custom SHADOW built-in dengan id sama — toggle enabled + useCount tersimpan dipertahankan, JSON built-in jadi fallback; .md custom shadow .json custom). Merge-nya fungsi murni top-level mergeCustomInto() (diuji JVM). Skill.kt: SkillMeta.custom + filePath. Drawer: entri "Skills" (ikon puzzle, Material extension path) di antara "Pengaturan" dan "Bubble mengambang" -> BARU ui/SkillsScreen.kt (daftar skill: nama, deskripsi, pemicu, toggle on/off masing-masing, badge Buatanmu/Bawaan, useCount, hapus custom dengan dialog konfirmasi; "Tambah Skill": deskripsi + pemicu opsional -> builder agent via AIRouter.generate(needsHeavyReasoning=true, Gemini dulu) -> extractJson -> validasi -> dialog approval (nama/deskripsi/pemicu/jumlah step/tools) -> simpan + reload, langsung jalan TANPA build ulang). Skill baru HANYA merangkai tools yang sudah ada; tool baru tetap butuh Kotlin + build (bukan v9.0). Log: SETIAP eksekusi skill sudah dicatat Orchestrator.runSkill via persistTrail (nama skill, trigger, hasil tiap langkah, hasil akhir — termasuk dibatalkan/gagal) dan tampil di Log — tidak perlu ubah Orchestrator; SkillsScreen menuliskan ini di bawah daftar.
+- (B) Export file: BARU core/ChatExport.kt (renderCsv/Markdown/Txt murni + renderPdf via android.graphics.pdf.PdfDocument bawaan, TANPA dependensi baru; wrap kata; tulis ke Downloads app-private + share via FileProvider). BARU ui/ExportDialog.kt (dialog pilih format, dipakai 3 layar; menuliskan jujur bahwa DOCX TIDAK tersedia — tidak ada pustaka ringan tanpa dependensi berat — jadi DOCX TIDAK termasuk v9.0). Entry point: menu ⋮ layar chat (percakapan aktif), layar Riwayat (sesi yang dibuka), layar Log (tombol Ekspor di samping judul Jejak — trail + routing log). Manifest: provider FileProvider authority com.mobius.fileprovider + res/xml/file_paths.xml (hanya Download/ app-private + exports/ internal).
+- (C) Bahasa Inggris default: LanguageManager: nilai tak dikenal/tak tersimpan -> EN (sebelumnya ID); initial collectAsState ID -> EN di MainActivity, SettingsScreen, GoogleAccountSettings, LogScreen; BubbleService language state + SubAgent default + Orchestrator getOrDefault fallback -> EN. Selector EN/ID di Settings TETAP (ID opsi kedua). LocalStrings default + currentStrings -> StringsEn. Grup string baru dibungkus V9Strings (lihat bawah).
+- (D) Aksi chat: menu ⋮ baru di top bar Home (ikon more_vert, di antara tombol percakapan baru dan avatar): Salin semua (clipboard + Toast), Pilih semua (mode seleksi: semua pesan terpilih, ketuk pesan untuk toggle, bar seleksi "N/M + Salin + Batal"; ChatHistoryView dapat param opsional selectedIds/onToggleSelect — panel bubble tidak kena), Hapus percakapan (dialog konfirmasi yang SAMA dengan layar Riwayat, strings panel.chatDeleteSessionConfirm + deleteSession sesi aktif; fallback sesi terbaru otomatis), Ekspor (ke B). Salin per-pesan SelectionContainer v8.9 tetap. Menu tekan-tahan bubble TIDAK dibangun ulang.
+- (E) Bubble tombol stop: BubbleService: taskJob + taskSeq + cancelKind terpisah dari chipJob (chipJob hanya penghapus teks chip 5 detik — JANGAN dipakai untuk task). onSubmit: submit baru menggantikan task lama (cancelKind="superseded", catch diam — status milik task baru); finally hanya membersihkan `working` bila seq == taskSeq (task lama tidak boleh mematikan spinner task baru). onStopTask(): cancelKind="user" -> cancel -> catch menampilkan "Cancelled"/"Dibatalkan" (strings v9 bubbleStop), BUKAN error; status tidak nyangkut (guard v7.1(c) dipertahankan). BubbleView: saat working, logo jadi tombol stop BERPUTAR — kotak putih ■ di atas logo yang digelapkan + CircularProgressIndicator berputar; ketuk logo membatalkan (clickable hanya saat working; saat idle logo tetap membuka panel seperti biasa; drag saat task jalan lewat area chip status). Tombol Stop auto-scroll terpisah dan tetap jalan.
+- (F) Tema terang: BARU MainActivity MobiusColorsLight (lightColorScheme cerminan gelap: background kertas #FAF9F6, surface putih, kartu abu muda #F0EFEA, teks gelap #1C1B18; aksen primary/secondary/tertiary logo SAMA — gradient logo tidak berubah; tertiary terang sengaja #7C4DFF, bukan lavender gelap #B388FF, supaya terbaca sebagai teks di putih). ThemeManager (DataStore "app_theme", default DARK — default TEMA tidak berubah, hanya default BAHASA yang jadi EN). MobiusTheme(darkTheme) dipakai kedua composition root (MobiusRoot + BubbleService showBubble/openPanel — bubble ikut tema aktif). Drawer: baris "Tema" TEPAT di bawah "Bubble mengambang", di atas "Riwayat" (koreksi Tuan 18:57 — BUKAN di Settings): label + dua pill Gelap/Terang (yang aktif beraksen primary). MobiusBackground/MobiusCard/MobiusSuccess/MobiusWarning jadi @Composable getter dari scheme (Success terang #2E7D32 / Warning #B26A00 agar kontras di putih). ~6 hardcode jadi theme-aware: glow radial Home (primary/secondary scheme), tombol kirim nonaktif (surfaceContainerHighest) + panahnya (onSurfaceVariant), tail bubble chat (primary), error ApprovalCard (scheme.error, tierColor jadi @Composable). Sweep grep Color(0xFF) di ui/+bubble/ (di luar definisi tema): hanya tinggal scheme, gradient logo, dan teks putih di atas gradient — tidak ada lagi warna teks/latar hardcode.
+- String: 5 grup baru (SkillsStrings 20, ExportStrings 11, ChatMenuStrings 6, ThemeStrings 3, BubbleStopStrings 2 — ID + EN) + drawerSkills. PENTING: kelimanya dibungkus SATU field MobiusStrings.v9: V9Strings — lima field datar akan membuat MobiusStrings 29 parameter konstruktor, melewati batas ART 25 (P0 26 Nov, dijaga MobiusStringsParamCountTest); kini tepat 25. Call site memakai strings.v9.*.
+- Tes: full suite 104/104 LOLOS, 0 gagal (69 lama + 35 baru). Baru: SkillRegistryCustomTest 17 (validator: valid, tool tak dikenal ditolak + dinamai, triggers kosong, id buruk, maxSteps 0/101, bukan JSON, round-trip skillToJson, buildSkillMd; builder: prompt memuat semua KNOWN_TOOLS + deskripsi, extractJson fenced/bare/prose/none; KNOWN_TOOLS == dispatch; loader: dir berisi json+md valid + json rusak + txt diabaikan, dir tak ada -> kosong; merge: custom shadow built-in dengan toggle/useCount dipertahankan + fallback, custom baru ditambahkan, .md shadow .json, file rusak dilewati), ChatExportTest 7 (CSV quoting koma/kutip/newline, Markdown, TXT, rowsFromMessages/Trail/RoutingLog, wrap), DrawerModelTest +2 (SKILLS di antara SETTINGS–BUBBLE_TOGGLE, THEME di antara BUBBLE_TOGGLE–HISTORY), ThemeTest 4 (gelap gelap/terang terang, kontras WCAG AA >= 4.5 background/onBackground + surface/onSurface + surfaceVariant/onSurfaceVariant + surfaceContainer/onSurface + errorContainer/onErrorContainer di KEDUA skema, aksen logo identik, tertiary sengaja beda), MobiusStringsV9Test 5 (EN berisi Inggris, ID berisi Indonesia, EN vs ID berbeda, default = StringsEn, semua string v9.0 tak kosong di kedua bahasa). CATATAN: 2 gagal dulu lalu diperbaiki — (1) validator maxSteps: parseSkill meng-clamp diam-diam (0->1, 101->100) sehingga cek hasil parse tak pernah gagal; validator kini cek nilai mentah JSON + batas timeoutMs diselaraskan 300000 (bukan 600000); (2) ThemeTest: tertiary gelap #B388FF vs terang #7C4DFF — sengaja beda (keterbacaan), ekspektasi test diperbaiki, bukan kode produksi. Compile error dulu: import com.mobius.core.memory.* salah (kelas MemoryStore di paket com.mobius.core, bukan .memory) di ChatExport + ChatExportTest; SkillsScreen memanggil setSkillEnabled (itu metode interface SkillMetaStore) — yang benar registry.setEnabled; LocalStrings.defaultValue tidak ada di Compose ini (dihapus dari test). Semua diperbaiki tanpa mengubah perilaku.
+- Version: 9.0 / versionCode 9.
+- APK ~/workspace/your_files/mobius-debug-v9.0.apk, 62.038.277 byte, SHA-256 9e2f6bb6bf3682c12577754e5679addf58811477d40fc05c87ebc7fa66710a3a, sertifikat SHA-256 fc30510abaa8848d5ce040b2a04049e95c5648630b6e755f1ab7de4908140e6e (cocok, keystore permanen). aapt2 dump badging: package com.mobius, versionCode 9, versionName 9.0. apksigner verify v2+v3 true. Izin tetap 13 (IDENTIK dengan v8.9, tidak ada izin baru). Dex marker: SkillRegistry 79, SkillValidator 13, SkillBuilder 5, SkillFileLoader 17, ChatExport 25, SkillsScreen 341, ExportFormatDialog 36, ThemeManager 20, MobiusColorsLight 1, themeScheme 1, mergeCustomInto 4, DrawerModel 9, THEME 9, SKILLS 1; string "Add Skill" 2, "Copy all" 1, "Select all" 1, "Delete conversation" 1, "Tambah Skill" 2, "Salin semua" 1, "Dibatalkan" 5; "leb_live_" 0 (tidak ada key di APK). GitHub TIDAK di-push.
+- PENTING buat Tuan: instal sebagai UPDATE, jangan uninstall — uninstall menghapus filesDir/crash-last.txt DAN filesDir/skills/ (skill custom yang sudah ditambahkan)!
+- Yang TIDAK termasuk: DOCX (.docs) — tidak ada pustaka ringan tanpa dependensi berat; dialog ekspor menuliskan ini dengan jujur.
+- Yang masih butuh tes perangkat (belum terbukti tanpa HP): (a) halaman Skills + alur Tambah Skill end-to-end (draf builder Gemini -> approval -> simpan -> reload -> skill jalan); (b) export keempat format + buka file + share sheet; (c) tampilan tema terang di semua layar (kontras diuji unit via WCAG AA pada skema, tapi tiap layar belum dilihat visual); toggle tema di drawer + persistensi setelah restart; (d) menu ⋮ chat (Salin semua / Pilih semua / Hapus / Ekspor) + bar seleksi; (e) logo bubble jadi tombol stop berputar saat task jalan + status jadi "Cancelled" setelah diketuk; (f) bahasa Inggris default di first-run (TOS tetap Inggris seperti v8.7) + ganti ke ID di Settings.
+- Catatan kecil: 3 import tak terpakai di SkillsScreen.kt (rememberScrollState, verticalScroll, FontWeight) — warning saja, dibiarkan supaya APK tetap cocok dengan source yang terverifikasi; bersihkan di versi berikut.
+
+## v9.2.4 — Self-growing agents (29 Nov 2026)
+
+Tiga fitur (perintah Tuan 22:57, 3 worker paralel + integrasi):
+
+1. **Loop → skill** (`LoopTraceToSkill.kt`, hook di `Orchestrator.maybeOfferSaveAsSkill`): jejak planning loop yang berhasil dikonversi jadi definisi Skill (parameter dari nilai ketikan, langkah kirim ditandai berisiko), ditawarkan lewat approval yang sudah ada — HANYA disimpan kalau disetujui. Pesan hasil mendapat baris "Skill tersimpan: <id>".
+2. **Tool `fetch_page`** (`FetchPageTool.kt`, terdaftar di `SkillRunner` + `PlanningAgent`): GET halaman web langsung (browser UA, timeout 15 dtk, cap HTML 2 MB, teks maks 8000 karakter, ekstraksi harga Rp/IDR/$/USD/€/£ + rentang, tidak pernah throw). Daftar tool LLM di `PromptBuilder` diperbarui (ditutup di integrasi). Tes: `FetchPageToolTest` 16 kasus lolos.
+3. **DynamicAgent** (`AgentDefinition.kt` + `DynamicAgent.kt`, wiring `TaskRouter`/`AgentFactory`/`PromptBuilder.definitionPrompt`): agen generik dari DATA definisi (nama, systemPrompt, allowedTools, maxSteps, triggers); frasa "buatkan agen..." → create mode (LLM tulis definisi JSON → validasi → simpan, persistensi `dynamic_agents/definitions.json` di filesDir, dimuat saat Orchestrator init — ditutup di integrasi); trigger cocok → run loop ReAct (cap langkah, abort 3 gagal beruntun, tool di luar allowed list ditolak, kirim pesan TIDAK PERNAH dieksekusi). Tes: `DynamicAgentTest` 15 kasus, `LoopTraceToSkillTest` 12 kasus lolos.
+
+- **Verifikasi:** suite penuh 189 tes, 1 gagal — HANYA ThemeTest yang sudah gagal sejak v9.2 (luminansi tema krem). Build exit 0; aapt2 versionCode 15 / 9.2.4; **apksigner SHA-256 46a5… terverifikasi** (update tanpa uninstall, data aman).
+- **APK:** `~/workspace/your_files/mobius-debug-v9.2.4.apk` (62.048.227 byte), link kedaluwarsa 1 Des 23:14 WIB.
+- **Temuan tes HP Tuan (29 Nov 23:38):** (1) "balas pesan terakhir di halaman ini" → "no WhatsApp window found" — fallback butuh chat WA yang benar-benar terbuka + watcher ON; kalau perintah diberi dari dalam aplikasi MOBIUS sendiri tanpa chat WA terbuka dan tanpa notifikasi baru, tidak ada yang bisa dibaca. (2) "build agent untuk membalas pesan lintas aplikasi" → planning loop gagal di `com.miui.home` ("No text found on screen") — akar: "build agent" (tanpa "an") TIDAK ada di `CREATE_AGENT_PHRASES` (hanya "build an agent"), jadi tidak masuk mode create DynamicAgent. Perbaikan (tambah "build agent" ke daftar) BELUM dibuat — menunggu perintah Tuan, akan jadi v9.2.5.
+- **README.md diperbarui 29 Nov 23:38** (perintah Tuan "update readmenya"): status v9.2.4, bagian "Self-growing agents (v9.2.4)" + "Phone-test findings (29 Nov 2026)" dengan dua temuan di atas.
+- **Push GitHub:** source v9.2.4 (147 file) commit `2c6056b2` di branch `main` (29 Nov 23:29); README + BUILD-LOG ini menyusul.
